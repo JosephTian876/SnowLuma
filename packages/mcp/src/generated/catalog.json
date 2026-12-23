@@ -10503,6 +10503,8 @@
         "properties": {
           "data": {
             "type": "object",
+            "description": "默认返回可直接发送的卡片对象；rawArkData=true 时原样返回服务端 JSON。",
+            "additionalProperties": true,
             "properties": {
               "ver": {
                 "description": "服务端卡片版本，原样透传"
@@ -10528,11 +10530,7 @@
               "miniappOpenRefer": {
                 "const": "10002"
               }
-            },
-            "required": [
-              "miniappShareOrigin",
-              "miniappOpenRefer"
-            ]
+            }
           }
         },
         "required": [
@@ -10547,9 +10545,10 @@
             "title": "示例视频",
             "desc": "视频介绍",
             "pic_url": "https://example.com/cover.png",
-            "jump_url": "https://www.bilibili.com/video/<video-id>"
+            "jump_url": "pages/video/video?bvid=<bvid>",
+            "web_url": "https://www.bilibili.com/video/<bvid>"
           },
-          "notes": "替换为实际分享地址；当前仅支持 bili 和 weibo。返回的 data 是卡片对象，不会自动发送。"
+          "notes": "替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/iconUrl 等参数。返回的 data 是卡片对象，不会自动发送。"
         }
       ],
       "readOnly": true,
@@ -10609,6 +10608,201 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "webUrl",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "web_url",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "rawArkData",
+          "type": "bool",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "raw_ark_data",
+          "type": "bool",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "iconUrl",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "icon_url",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "appId",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "app_id",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sdkId",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sdk_id",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "scene",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "templateType",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "template_type",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "businessType",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "business_type",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "verType",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "ver_type",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "shareType",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "share_type",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "versionId",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "version_id",
+          "type": "string",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "withShareTicket",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "with_share_ticket",
+          "type": "int",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       ],
       "invariants": [],
@@ -10635,6 +10829,86 @@
           },
           "jump_url": {
             "type": "string"
+          },
+          "webUrl": {
+            "type": "string"
+          },
+          "web_url": {
+            "type": "string"
+          },
+          "rawArkData": {
+            "type": "boolean"
+          },
+          "raw_ark_data": {
+            "type": "boolean"
+          },
+          "iconUrl": {
+            "type": "string"
+          },
+          "icon_url": {
+            "type": "string"
+          },
+          "appId": {
+            "type": "string"
+          },
+          "app_id": {
+            "type": "string"
+          },
+          "sdkId": {
+            "type": "string"
+          },
+          "sdk_id": {
+            "type": "string"
+          },
+          "scene": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "templateType": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "template_type": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "businessType": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "business_type": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "verType": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ver_type": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "shareType": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "share_type": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "version_id": {
+            "type": "string"
+          },
+          "withShareTicket": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "with_share_ticket": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": true

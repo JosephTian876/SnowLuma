@@ -100,7 +100,14 @@ export {
     type HistorySyncState,
     type PrivateHistorySyncState,
 } from './message';
-export { MiscApi } from './misc';
+export {
+    MiscApi,
+    MINI_APP_DEFAULT_SDK_ID,
+    MINI_APP_TEMPLATES,
+    type MiniAppArkOptions,
+    type MiniAppPresetType,
+    type MiniAppTemplate,
+} from './misc';
 export { ProfileApi } from './profile';
 export { QzoneApi } from './qzone';
 export { FlashTransferApi, type FlashFileInfo } from './flash-transfer';

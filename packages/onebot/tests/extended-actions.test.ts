@@ -2975,3 +2975,106 @@ describe('extended-actions / create_flash_task (#361)', () => {
         expect(createFlashTask).not.toHaveBeenCalled();
     });
 });
+
+describe('extended-actions / get_mini_app_ark', () => {
+    it('forwards Bilibili camelCase params including webUrl (video_watch parity)', async () => {
+        const getMiniAppArk = vi.fn(async () => ({
+            data: {
+                app: 'com.tencent.miniapp_01',
+                miniappShareOrigin: 3,
+                miniappOpenRefer: '10002',
+            },
+        }));
+        const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
+        const res = await makeHandler(fakeCtx(bridge)).handle('get_mini_app_ark', {
+            type: 'bili',
+            title: '测试视频',
+            desc: 'UP主',
+            picUrl: 'https://i0.hdslb.com/bfs/archive/cover.jpg',
+            jumpUrl: 'pages/video/video?bvid=BV1GJ411x7h7',
+            webUrl: 'https://www.bilibili.com/video/BV1GJ411x7h7',
+        });
+        expect(res).toMatchObject({ status: 'ok', retcode: 0 });
+        expect(getMiniAppArk).toHaveBeenCalledWith(
+            expect.objectContaining({
+                type: 'bili',
+                title: '测试视频',
+                desc: 'UP主',
+                picUrl: 'https://i0.hdslb.com/bfs/archive/cover.jpg',
+                jumpUrl: 'pages/video/video?bvid=BV1GJ411x7h7',
+                webUrl: 'https://www.bilibili.com/video/BV1GJ411x7h7',
+                rawArkData: undefined,
+            }),
+        );
+    });
+
+    it('supports NapCat custom mode (without type), string-encoded ints, and rawArkData', async () => {
+        const getMiniAppArk = vi.fn(async () => ({ data: { appName: 'com.tencent.miniapp_01' } }));
+        const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
+        const res = await makeHandler(fakeCtx(bridge)).handle('get_mini_app_ark', {
+            title: '自定义',
+            desc: '简介',
+            picUrl: 'https://example.com/p.png',
+            jumpUrl: 'pages/index/index',
+            webUrl: 'https://example.com',
+            iconUrl: 'https://example.com/icon.png',
+            appId: '1109937557',
+            sdkId: 'V1_PC_MINISDK_99.99.99_1_APP_A',
+            scene: '1',
+            templateType: '1',
+            businessType: '0',
+            verType: '3',
+            shareType: '0',
+            versionId: 'cfc5f7b05b44b5956502edaecf9d2240',
+            withShareTicket: '0',
+            rawArkData: 'true',
+        });
+        expect(res).toMatchObject({ status: 'ok', retcode: 0 });
+        expect(getMiniAppArk).toHaveBeenCalledWith({
+            type: 'custom',
+            title: '自定义',
+            desc: '简介',
+            picUrl: 'https://example.com/p.png',
+            jumpUrl: 'pages/index/index',
+            webUrl: 'https://example.com',
+            rawArkData: true,
+            iconUrl: 'https://example.com/icon.png',
+            appId: '1109937557',
+            sdkId: 'V1_PC_MINISDK_99.99.99_1_APP_A',
+            scene: 1,
+            templateType: 1,
+            businessType: 0,
+            verType: 3,
+            shareType: 0,
+            versionId: 'cfc5f7b05b44b5956502edaecf9d2240',
+            withShareTicket: 0,
+        });
+    });
+
+    it('supports snake_case params and defaults omitted type/appId to bili', async () => {
+        const getMiniAppArk = vi.fn(async () => ({ data: { miniappShareOrigin: 3 } }));
+        const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
+        const res = await makeHandler(fakeCtx(bridge)).handle('get_mini_app_ark', {
+            title: 't',
+            desc: 'd',
+            pic_url: 'https://example.com/p.png',
+            jump_url: 'pages/video/video?bvid=BV1xx411c7mD',
+            web_url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+            version_id: 'override_hash',
+            ver_type: 3,
+            raw_ark_data: false,
+        });
+        expect(res).toMatchObject({ status: 'ok', retcode: 0 });
+        expect(getMiniAppArk).toHaveBeenCalledWith(
+            expect.objectContaining({
+                type: 'bili',
+                picUrl: 'https://example.com/p.png',
+                jumpUrl: 'pages/video/video?bvid=BV1xx411c7mD',
+                webUrl: 'https://www.bilibili.com/video/BV1xx411c7mD',
+                versionId: 'override_hash',
+                verType: 3,
+                rawArkData: false,
+            }),
+        );
+    });
+});

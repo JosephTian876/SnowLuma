@@ -4652,9 +4652,10 @@ export const actions = [
                     title: '示例视频',
                     desc: '视频介绍',
                     pic_url: 'https://example.com/cover.png',
-                    jump_url: 'https://www.bilibili.com/video/<video-id>',
+                    jump_url: 'pages/video/video?bvid=<bvid>',
+                    web_url: 'https://www.bilibili.com/video/<bvid>',
                 },
-                notes: '替换为实际分享地址；当前仅支持 bili 和 weibo。返回的 data 是卡片对象，不会自动发送。',
+                notes: '替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/iconUrl 等参数。返回的 data 是卡片对象，不会自动发送。',
             },
         ],
         returnsSchema: {
@@ -4662,6 +4663,9 @@ export const actions = [
             properties: {
                 data: {
                     type: 'object',
+                    description:
+                        '默认返回可直接发送的卡片对象；rawArkData=true 时原样返回服务端 JSON。',
+                    additionalProperties: true,
                     properties: {
                         ver: {
                             description: '服务端卡片版本，原样透传',
@@ -4688,7 +4692,6 @@ export const actions = [
                             const: '10002',
                         },
                     },
-                    required: ['miniappShareOrigin', 'miniappOpenRefer'],
                 },
             },
             required: ['data'],
@@ -4703,20 +4706,67 @@ export const actions = [
             pic_url: f.string().optional(),
             jumpUrl: f.string().optional(),
             jump_url: f.string().optional(),
+            webUrl: f.string().optional(),
+            web_url: f.string().optional(),
+            rawArkData: f.bool().optional(),
+            raw_ark_data: f.bool().optional(),
+            iconUrl: f.string().optional(),
+            icon_url: f.string().optional(),
+            appId: f.string().optional(),
+            app_id: f.string().optional(),
+            sdkId: f.string().optional(),
+            sdk_id: f.string().optional(),
+            scene: f.int({ min: 0 }).optional(),
+            templateType: f.int({ min: 0 }).optional(),
+            template_type: f.int({ min: 0 }).optional(),
+            businessType: f.int({ min: 0 }).optional(),
+            business_type: f.int({ min: 0 }).optional(),
+            verType: f.int({ min: 0 }).optional(),
+            ver_type: f.int({ min: 0 }).optional(),
+            shareType: f.int({ min: 0 }).optional(),
+            share_type: f.int({ min: 0 }).optional(),
+            versionId: f.string().optional(),
+            version_id: f.string().optional(),
+            withShareTicket: f.int({ min: 0 }).optional(),
+            with_share_ticket: f.int({ min: 0 }).optional(),
         },
         run: async (p, ctx) => {
-            const type = p.type || 'bili';
+            const appId = p.appId || p.app_id || undefined;
+            const type = p.type || (appId ? 'custom' : 'bili');
             const title = p.title || '';
             const desc = p.desc || '';
             const picUrl = p.picUrl || p.pic_url || '';
             const jumpUrl = p.jumpUrl || p.jump_url || '';
-            const data = await ctx.bridge.apis.misc.getMiniAppArk(
+            const webUrl = p.webUrl || p.web_url || undefined;
+            const rawArkData = p.rawArkData ?? p.raw_ark_data;
+            const iconUrl = p.iconUrl || p.icon_url || undefined;
+            const sdkId = p.sdkId || p.sdk_id || undefined;
+            const scene = p.scene;
+            const templateType = p.templateType ?? p.template_type;
+            const businessType = p.businessType ?? p.business_type;
+            const verType = p.verType ?? p.ver_type;
+            const shareType = p.shareType ?? p.share_type;
+            const versionId = p.versionId || p.version_id || undefined;
+            const withShareTicket = p.withShareTicket ?? p.with_share_ticket;
+            const data = await ctx.bridge.apis.misc.getMiniAppArk({
                 type,
                 title,
                 desc,
                 picUrl,
                 jumpUrl,
-            );
+                webUrl,
+                rawArkData,
+                iconUrl,
+                appId,
+                sdkId,
+                scene,
+                templateType,
+                businessType,
+                verType,
+                shareType,
+                versionId,
+                withShareTicket,
+            });
             return okResponse(data);
         },
     }),

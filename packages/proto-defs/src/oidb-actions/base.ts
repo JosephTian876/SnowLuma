@@ -705,13 +705,40 @@ export interface Oidb0x990TranslateResp {
 export interface Oidb0x990Resp {
     translateResp?: pb<2, Oidb0x990TranslateResp>;
 }
+export interface MiniAppShareExtInfo {
+    field2?: pb<2, bytes>;
+}
+export interface MiniAppShareTemplate {
+    templateId?: pb<1, string>;
+    templateData?: pb<2, string>;
+}
+// LightAppSvc.mini_app_share.AdaptShareInfo request body (tags 1-20).
+// Explicit presence on uint32 flags ensures zero values (businessType=0,
+// shareType=0, withShareTicket=0) are serialized on the wire; verType=3
+// (ONLINE) and versionId are required so mobile QQ opens the release build
+// instead of aborting with "该小程序正在内测中", and webURL populates
+// meta.detail_1.qqdocurl.
 export interface MiniAppShareReqBody {
+    extInfo?: pb<1, MiniAppShareExtInfo>;
     appid?: pb<2, string>;
     title?: pb<3, string>;
     desc?: pb<4, string>;
+    time?: pb<5, uint_64>;
+    scene?: pb_optional<6, uint_32>;
+    templateType?: pb_optional<7, uint_32>;
+    businessType?: pb_optional<8, uint_32>;
     picUrl?: pb<9, string>;
+    vidUrl?: pb<10, string>;
     jumpUrl?: pb<11, string>;
     iconUrl?: pb<12, string>;
+    verType?: pb_optional<13, uint_32>;
+    shareType?: pb_optional<14, uint_32>;
+    versionId?: pb<15, string>;
+    withShareTicket?: pb_optional<16, uint_32>;
+    webURL?: pb<17, string>;
+    appidRich?: pb<18, bytes>;
+    template?: pb<19, MiniAppShareTemplate>;
+    field20?: pb<20, string>;
 }
 export interface MiniAppShareReq {
     sdkVersion?: pb<2, string>;

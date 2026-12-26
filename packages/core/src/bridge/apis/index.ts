@@ -103,6 +103,8 @@ export {
 export {
     MiscApi,
     MINI_APP_DEFAULT_SDK_ID,
+    MINI_APP_DEFAULT_SHARE_SCENE,
+    MINI_APP_OPENSDK_SHARE_SCENE,
     MINI_APP_TEMPLATES,
     type MiniAppArkOptions,
     type MiniAppPresetType,

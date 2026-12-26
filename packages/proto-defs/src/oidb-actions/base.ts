@@ -3,6 +3,7 @@ import type {
     pb_optional,
     pb_repeated,
     int_32,
+    int_64,
     uint_32,
     uint_64,
     bool,
@@ -712,18 +713,19 @@ export interface MiniAppShareTemplate {
     templateId?: pb<1, string>;
     templateData?: pb<2, string>;
 }
-// LightAppSvc.mini_app_share.AdaptShareInfo request body (tags 1-20).
+// LightAppSvc.mini_app_share.AdaptShareInfo request body (tags 1-20),
+// aligned with mobile QQ's MiniProgramShare$StAdaptShareInfoReq.
 // Explicit presence on uint32 flags ensures zero values (businessType=0,
-// shareType=0, withShareTicket=0) are serialized on the wire; verType=3
-// (ONLINE) and versionId are required so mobile QQ opens the release build
-// instead of aborting with "该小程序正在内测中", and webURL populates
-// meta.detail_1.qqdocurl.
+// shareType=0, withShareTicket=0) are serialized on the wire; time (tag 5)
+// is Unix seconds (uint32); verType=3 (ONLINE) selects the release build;
+// scene=3 + appidRich (tag 18, QQ OpenSDK app id, e.g. "100951776" for
+// Bilibili) issues an OpenSDK card with meta.detail_1.scene=1036 instead of 0.
 export interface MiniAppShareReqBody {
     extInfo?: pb<1, MiniAppShareExtInfo>;
     appid?: pb<2, string>;
     title?: pb<3, string>;
     desc?: pb<4, string>;
-    time?: pb<5, uint_64>;
+    time?: pb<5, uint_32>;
     scene?: pb_optional<6, uint_32>;
     templateType?: pb_optional<7, uint_32>;
     businessType?: pb_optional<8, uint_32>;
@@ -736,9 +738,9 @@ export interface MiniAppShareReqBody {
     versionId?: pb<15, string>;
     withShareTicket?: pb_optional<16, uint_32>;
     webURL?: pb<17, string>;
-    appidRich?: pb<18, bytes>;
+    appidRich?: pb<18, string>;
     template?: pb<19, MiniAppShareTemplate>;
-    field20?: pb<20, string>;
+    rcvOpenId?: pb<20, string>;
 }
 export interface MiniAppShareReq {
     sdkVersion?: pb<2, string>;
@@ -747,8 +749,11 @@ export interface MiniAppShareReq {
 export interface MiniAppShareRespBody {
     jsonStr?: pb<2, string>;
 }
+// Matches NS_QWEB_PROTOCAL.StQWebRsp: tag 2 retCode is a signed int64
+// (e.g. -100072100 when OpenSDK appidRich validation rejects a request).
 export interface MiniAppShareResp {
-    status?: pb<2, uint_32>;
+    seq?: pb<1, uint_64>;
+    retCode?: pb<2, int_64>;
     msg?: pb<3, string>;
     body?: pb<4, MiniAppShareRespBody>;
 }

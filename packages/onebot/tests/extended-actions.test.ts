@@ -2981,8 +2981,7 @@ describe('extended-actions / get_mini_app_ark', () => {
         const getMiniAppArk = vi.fn(async () => ({
             data: {
                 app: 'com.tencent.miniapp_01',
-                miniappShareOrigin: 3,
-                miniappOpenRefer: '10002',
+                needShareCallBack: false,
             },
         }));
         const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
@@ -3008,7 +3007,7 @@ describe('extended-actions / get_mini_app_ark', () => {
         );
     });
 
-    it('supports NapCat custom mode (without type), string-encoded ints, and rawArkData', async () => {
+    it('supports custom mode (without type), OpenSDK appidRich, string-encoded ints, and rawArkData', async () => {
         const getMiniAppArk = vi.fn(async () => ({ data: { appName: 'com.tencent.miniapp_01' } }));
         const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
         const res = await makeHandler(fakeCtx(bridge)).handle('get_mini_app_ark', {
@@ -3017,16 +3016,21 @@ describe('extended-actions / get_mini_app_ark', () => {
             picUrl: 'https://example.com/p.png',
             jumpUrl: 'pages/index/index',
             webUrl: 'https://example.com',
+            vidUrl: 'https://example.com/v.mp4',
             iconUrl: 'https://example.com/icon.png',
             appId: '1109937557',
+            appidRich: '100951776',
             sdkId: 'V1_PC_MINISDK_99.99.99_1_APP_A',
-            scene: '1',
+            scene: '3',
             templateType: '1',
             businessType: '0',
             verType: '3',
             shareType: '0',
-            versionId: 'cfc5f7b05b44b5956502edaecf9d2240',
+            versionId: '',
             withShareTicket: '0',
+            templateId: 'tpl_1',
+            templateData: '{"k":"v"}',
+            rcvOpenId: 'open_123',
             rawArkData: 'true',
         });
         expect(res).toMatchObject({ status: 'ok', retcode: 0 });
@@ -3037,22 +3041,27 @@ describe('extended-actions / get_mini_app_ark', () => {
             picUrl: 'https://example.com/p.png',
             jumpUrl: 'pages/index/index',
             webUrl: 'https://example.com',
+            vidUrl: 'https://example.com/v.mp4',
             rawArkData: true,
             iconUrl: 'https://example.com/icon.png',
             appId: '1109937557',
+            appidRich: '100951776',
             sdkId: 'V1_PC_MINISDK_99.99.99_1_APP_A',
-            scene: 1,
+            scene: 3,
             templateType: 1,
             businessType: 0,
             verType: 3,
             shareType: 0,
-            versionId: 'cfc5f7b05b44b5956502edaecf9d2240',
+            versionId: '',
             withShareTicket: 0,
+            templateId: 'tpl_1',
+            templateData: '{"k":"v"}',
+            rcvOpenId: 'open_123',
         });
     });
 
-    it('supports snake_case params and defaults omitted type/appId to bili', async () => {
-        const getMiniAppArk = vi.fn(async () => ({ data: { miniappShareOrigin: 3 } }));
+    it('supports snake_case params including appid_rich and defaults omitted type/appId to bili', async () => {
+        const getMiniAppArk = vi.fn(async () => ({ data: { needShareCallBack: false } }));
         const bridge = fakeBridge({ apis: { misc: { getMiniAppArk } } });
         const res = await makeHandler(fakeCtx(bridge)).handle('get_mini_app_ark', {
             title: 't',
@@ -3060,8 +3069,13 @@ describe('extended-actions / get_mini_app_ark', () => {
             pic_url: 'https://example.com/p.png',
             jump_url: 'pages/video/video?bvid=BV1xx411c7mD',
             web_url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+            vid_url: 'https://example.com/v.mp4',
+            appid_rich: '100951776',
             version_id: 'override_hash',
             ver_type: 3,
+            template_id: 'tpl_snake',
+            template_data: '{}',
+            rcv_open_id: 'openid_snake',
             raw_ark_data: false,
         });
         expect(res).toMatchObject({ status: 'ok', retcode: 0 });
@@ -3071,8 +3085,13 @@ describe('extended-actions / get_mini_app_ark', () => {
                 picUrl: 'https://example.com/p.png',
                 jumpUrl: 'pages/video/video?bvid=BV1xx411c7mD',
                 webUrl: 'https://www.bilibili.com/video/BV1xx411c7mD',
+                vidUrl: 'https://example.com/v.mp4',
+                appidRich: '100951776',
                 versionId: 'override_hash',
                 verType: 3,
+                templateId: 'tpl_snake',
+                templateData: '{}',
+                rcvOpenId: 'openid_snake',
                 rawArkData: false,
             }),
         );

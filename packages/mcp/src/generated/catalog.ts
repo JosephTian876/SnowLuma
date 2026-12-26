@@ -10518,6 +10518,10 @@ export const ACTIONS: CatalogAction[] = [
             "config": {
               "description": "服务端卡片配置，原样透传"
             },
+            "needShareCallBack": {
+              "type": "boolean",
+              "description": "卡片分享回调标记，对齐原生小程序卡片"
+            },
             "app": {
               "description": "服务端应用名，原样透传"
             },
@@ -10526,12 +10530,6 @@ export const ACTIONS: CatalogAction[] = [
             },
             "meta": {
               "description": "服务端卡片元数据，原样透传"
-            },
-            "miniappShareOrigin": {
-              "const": 3
-            },
-            "miniappOpenRefer": {
-              "const": "10002"
             }
           }
         }
@@ -10551,7 +10549,7 @@ export const ACTIONS: CatalogAction[] = [
           "jump_url": "pages/video/video?bvid=<bvid>",
           "web_url": "https://www.bilibili.com/video/<bvid>"
         },
-        "notes": "替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/iconUrl 等参数。返回的 data 是卡片对象，不会自动发送。"
+        "notes": "替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/appidRich/scene 等参数（bili 预设优先按 OpenSDK scene=3 签发 scene=1036 卡片并在服务端拒绝时自动回退）。返回的 data 是卡片对象，不会自动发送。"
       }
     ],
     "readOnly": true,
@@ -10629,6 +10627,22 @@ export const ACTIONS: CatalogAction[] = [
         }
       },
       {
+        "name": "vidUrl",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "vid_url",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
         "name": "rawArkData",
         "type": "bool",
         "required": false,
@@ -10670,6 +10684,22 @@ export const ACTIONS: CatalogAction[] = [
       },
       {
         "name": "app_id",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "appidRich",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "appid_rich",
         "type": "string",
         "required": false,
         "schema": {
@@ -10806,6 +10836,54 @@ export const ACTIONS: CatalogAction[] = [
           "type": "integer",
           "minimum": 0
         }
+      },
+      {
+        "name": "templateId",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "template_id",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "templateData",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "template_data",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "rcvOpenId",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "rcv_open_id",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
       }
     ],
     "invariants": [],
@@ -10839,6 +10917,12 @@ export const ACTIONS: CatalogAction[] = [
         "web_url": {
           "type": "string"
         },
+        "vidUrl": {
+          "type": "string"
+        },
+        "vid_url": {
+          "type": "string"
+        },
         "rawArkData": {
           "type": "boolean"
         },
@@ -10855,6 +10939,12 @@ export const ACTIONS: CatalogAction[] = [
           "type": "string"
         },
         "app_id": {
+          "type": "string"
+        },
+        "appidRich": {
+          "type": "string"
+        },
+        "appid_rich": {
           "type": "string"
         },
         "sdkId": {
@@ -10912,6 +11002,24 @@ export const ACTIONS: CatalogAction[] = [
         "with_share_ticket": {
           "type": "integer",
           "minimum": 0
+        },
+        "templateId": {
+          "type": "string"
+        },
+        "template_id": {
+          "type": "string"
+        },
+        "templateData": {
+          "type": "string"
+        },
+        "template_data": {
+          "type": "string"
+        },
+        "rcvOpenId": {
+          "type": "string"
+        },
+        "rcv_open_id": {
+          "type": "string"
         }
       },
       "additionalProperties": true

@@ -4655,7 +4655,7 @@ export const actions = [
                     jump_url: 'pages/video/video?bvid=<bvid>',
                     web_url: 'https://www.bilibili.com/video/<bvid>',
                 },
-                notes: '替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/iconUrl 等参数。返回的 data 是卡片对象，不会自动发送。',
+                notes: '替换为实际分享地址；支持 bili、weibo 预设以及自定义 appId/appidRich/scene 等参数（bili 预设优先按 OpenSDK scene=3 签发 scene=1036 卡片并在服务端拒绝时自动回退）。返回的 data 是卡片对象，不会自动发送。',
             },
         ],
         returnsSchema: {
@@ -4676,6 +4676,10 @@ export const actions = [
                         config: {
                             description: '服务端卡片配置，原样透传',
                         },
+                        needShareCallBack: {
+                            type: 'boolean',
+                            description: '卡片分享回调标记，对齐原生小程序卡片',
+                        },
                         app: {
                             description: '服务端应用名，原样透传',
                         },
@@ -4684,12 +4688,6 @@ export const actions = [
                         },
                         meta: {
                             description: '服务端卡片元数据，原样透传',
-                        },
-                        miniappShareOrigin: {
-                            const: 3,
-                        },
-                        miniappOpenRefer: {
-                            const: '10002',
                         },
                     },
                 },
@@ -4708,12 +4706,16 @@ export const actions = [
             jump_url: f.string().optional(),
             webUrl: f.string().optional(),
             web_url: f.string().optional(),
+            vidUrl: f.string().optional(),
+            vid_url: f.string().optional(),
             rawArkData: f.bool().optional(),
             raw_ark_data: f.bool().optional(),
             iconUrl: f.string().optional(),
             icon_url: f.string().optional(),
             appId: f.string().optional(),
             app_id: f.string().optional(),
+            appidRich: f.string().optional(),
+            appid_rich: f.string().optional(),
             sdkId: f.string().optional(),
             sdk_id: f.string().optional(),
             scene: f.int({ min: 0 }).optional(),
@@ -4729,6 +4731,12 @@ export const actions = [
             version_id: f.string().optional(),
             withShareTicket: f.int({ min: 0 }).optional(),
             with_share_ticket: f.int({ min: 0 }).optional(),
+            templateId: f.string().optional(),
+            template_id: f.string().optional(),
+            templateData: f.string().optional(),
+            template_data: f.string().optional(),
+            rcvOpenId: f.string().optional(),
+            rcv_open_id: f.string().optional(),
         },
         run: async (p, ctx) => {
             const appId = p.appId || p.app_id || undefined;
@@ -4738,16 +4746,21 @@ export const actions = [
             const picUrl = p.picUrl || p.pic_url || '';
             const jumpUrl = p.jumpUrl || p.jump_url || '';
             const webUrl = p.webUrl || p.web_url || undefined;
+            const vidUrl = p.vidUrl || p.vid_url || undefined;
             const rawArkData = p.rawArkData ?? p.raw_ark_data;
-            const iconUrl = p.iconUrl || p.icon_url || undefined;
+            const iconUrl = p.iconUrl !== undefined ? p.iconUrl : p.icon_url;
+            const appidRich = p.appidRich !== undefined ? p.appidRich : p.appid_rich;
             const sdkId = p.sdkId || p.sdk_id || undefined;
             const scene = p.scene;
             const templateType = p.templateType ?? p.template_type;
             const businessType = p.businessType ?? p.business_type;
             const verType = p.verType ?? p.ver_type;
             const shareType = p.shareType ?? p.share_type;
-            const versionId = p.versionId || p.version_id || undefined;
+            const versionId = p.versionId !== undefined ? p.versionId : p.version_id;
             const withShareTicket = p.withShareTicket ?? p.with_share_ticket;
+            const templateId = p.templateId || p.template_id || undefined;
+            const templateData = p.templateData || p.template_data || undefined;
+            const rcvOpenId = p.rcvOpenId || p.rcv_open_id || undefined;
             const data = await ctx.bridge.apis.misc.getMiniAppArk({
                 type,
                 title,
@@ -4755,9 +4768,11 @@ export const actions = [
                 picUrl,
                 jumpUrl,
                 webUrl,
+                vidUrl,
                 rawArkData,
                 iconUrl,
                 appId,
+                appidRich,
                 sdkId,
                 scene,
                 templateType,
@@ -4766,6 +4781,9 @@ export const actions = [
                 shareType,
                 versionId,
                 withShareTicket,
+                templateId,
+                templateData,
+                rcvOpenId,
             });
             return okResponse(data);
         },

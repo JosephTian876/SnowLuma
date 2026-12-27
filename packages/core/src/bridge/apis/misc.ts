@@ -145,7 +145,7 @@ function isMiniAppPreset(value: string): value is MiniAppPresetType {
 }
 
 function normalizeMiniAppTimestampSeconds(time?: number | bigint): number {
-    if (time === undefined) {
+    if (time === undefined || (typeof time === 'number' && !Number.isFinite(time))) {
         return Math.floor(Date.now() / 1000) >>> 0;
     }
 

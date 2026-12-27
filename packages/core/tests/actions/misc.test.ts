@@ -346,6 +346,33 @@ describe('apis/misc', () => {
         expect(decoded.body?.appidRich ?? '').toBe('');
     });
 
+    it('getMiniAppArk falls back to current Unix seconds when non-finite numeric time is passed', async () => {
+        const bridge = mockBridge();
+        const beforeSec = Math.floor(Date.now() / 1000);
+
+        for (const badTime of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+            bridge.sendRawPacket.mockResolvedValueOnce(packMiniAppResponse(SAMPLE_RAW_ARK));
+
+            await new MiscApi(bridge as any).getMiniAppArk({
+                type: 'bili',
+                title: '哔哩哔哩',
+                desc: 'non-finite timestamp guard',
+                picUrl: 'https://i0.hdslb.com/bfs/archive/cover.jpg',
+                jumpUrl: 'pages/video/video?bvid=BV1GJ411x7h7',
+                time: badTime,
+            });
+        }
+
+        const afterSec = Math.floor(Date.now() / 1000);
+        expect(bridge.sendRawPacket).toHaveBeenCalledTimes(3);
+
+        for (const call of bridge.sendRawPacket.mock.calls) {
+            const decoded = protobuf_decode<MiniAppShareReq>(call[1]);
+            expect(decoded.body?.time).toBeGreaterThanOrEqual(beforeSec);
+            expect(decoded.body?.time).toBeLessThanOrEqual(afterSec);
+        }
+    });
+
     it('getMiniAppArk encodes Weibo preset with https icon, verType=3, versionId, uint32 seconds, and allows overrides', async () => {
         const bridge = mockBridge();
         bridge.sendRawPacket.mockResolvedValueOnce(packMiniAppResponse(SAMPLE_RAW_ARK));

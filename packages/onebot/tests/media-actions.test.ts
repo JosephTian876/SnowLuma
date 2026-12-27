@@ -216,6 +216,63 @@ describe('refreshMessageMedia — file segments', () => {
         });
     });
 
+    it('parses a positive integer string busid and forwards it on group files', async () => {
+        const { ref, getUrl } = makeRefreshRef({
+            meta: makeMeta(true, 20001),
+        });
+        const event: JsonObject = {
+            message_type: 'group',
+            group_id: 20001,
+            message: [
+                {
+                    type: 'file',
+                    data: {
+                        file: 'temp.bin',
+                        file_id: '/fid-str-busid',
+                        file_size: 128,
+                        busid: ' 104 ',
+                        url: 'https://ftn.example/old',
+                    },
+                },
+            ],
+            raw_message: '',
+        };
+
+        await refreshMessageMedia(ref, 43, event);
+
+        expect(getUrl).toHaveBeenCalledExactlyOnceWith(20001, '/fid-str-busid', 104);
+    });
+
+    it.each([1.5, '102.5', 0, '0', -102, '   ', ''])(
+        'omits non-integer or non-positive busid (%j) without truncating',
+        async (invalidBusId) => {
+            const { ref, getUrl } = makeRefreshRef({
+                meta: makeMeta(true, 20001),
+            });
+            const event: JsonObject = {
+                message_type: 'group',
+                group_id: 20001,
+                message: [
+                    {
+                        type: 'file',
+                        data: {
+                            file: 'doc.bin',
+                            file_id: '/fid-invalid-busid',
+                            file_size: 64,
+                            busid: invalidBusId,
+                            url: 'https://ftn.example/old',
+                        },
+                    },
+                ],
+                raw_message: '',
+            };
+
+            await refreshMessageMedia(ref, 44, event);
+
+            expect(getUrl).toHaveBeenCalledExactlyOnceWith(20001, '/fid-invalid-busid');
+        },
+    );
+
     it('refreshes a private file URL using file_id and file_hash and updates raw_message', async () => {
         const { ref, getUrl, getPrivateUrl } = makeRefreshRef({
             meta: makeMeta(false, 67890),

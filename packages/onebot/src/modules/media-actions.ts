@@ -40,12 +40,12 @@ function nonEmptyString(value: unknown): string {
 
 function optionalPositiveBusId(raw: unknown): number | undefined {
     const n =
-        typeof raw === 'number' && Number.isFinite(raw)
-            ? Math.trunc(raw)
-            : typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))
-              ? Math.trunc(Number(raw))
-              : NaN;
-    return Number.isInteger(n) && n > 0 ? n : undefined;
+        typeof raw === 'number'
+            ? raw
+            : typeof raw === 'string' && raw.trim() !== ''
+              ? Number(raw)
+              : Number.NaN;
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
 function resolveFileTarget(

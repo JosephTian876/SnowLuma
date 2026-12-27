@@ -5,13 +5,51 @@ import type { ImageUrlResolver } from '../event-converter';
 import type { CachedImage, MediaStore } from '../media-store';
 import type { MessageStore } from '../message-store';
 import type { OneBotInstanceContext } from '../instance-context';
-import { resolveRemoteMediaUrl } from '../media-url-resolver';
-import { imageMd5FromFile, isStoredMediaSegment } from '../message-media';
+import { resolveRemoteFileUrl, resolveRemoteMediaUrl } from '../media-url-resolver';
+import { imageMd5FromFile, isStoredFileSegment, isStoredMediaSegment } from '../message-media';
 import { segmentsToRawMessage } from '../helper/cq';
 import { pttTransKey, requestPttTransText } from './ptt-trans-waiter';
 import type { JsonObject } from '../types';
 
 const log = createLogger('OneBot');
+
+function nonEmptyString(value: unknown): string {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+function optionalPositiveBusId(raw: unknown): number | undefined {
+    const n =
+        typeof raw === 'number' && Number.isFinite(raw)
+            ? Math.trunc(raw)
+            : typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))
+              ? Math.trunc(Number(raw))
+              : NaN;
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+function resolveFileTarget(
+    meta: { isGroup: boolean; targetId: number } | null,
+    event: JsonObject,
+): { isGroup: boolean; targetId: number } | null {
+    if (meta) {
+        return { isGroup: meta.isGroup, targetId: meta.targetId };
+    }
+
+    if (event.message_type === 'group') {
+        const groupId = Number(event.group_id);
+        return Number.isSafeInteger(groupId) && groupId > 0
+            ? { isGroup: true, targetId: groupId }
+            : null;
+    }
+
+    if (event.message_type === 'private') {
+        const target = Number(event.target_id ?? event.user_id ?? 0);
+        const targetId = Number.isSafeInteger(target) && target > 0 ? target : 0;
+        return { isGroup: false, targetId };
+    }
+
+    return null;
+}
 
 export async function refreshMessageMedia(
     ref: Pick<OneBotInstanceContext, 'bridge' | 'messageStore' | 'mediaStore' | 'converterCtx'>,
@@ -23,9 +61,15 @@ export async function refreshMessageMedia(
     }
 
     const segments = event.message.filter(isStoredMediaSegment);
+    const fileSegments = event.message.filter(isStoredFileSegment);
+
+    if (segments.length === 0 && fileSegments.length === 0) {
+        return;
+    }
+
     const voiceVideoSegments = segments.filter((segment) => segment.type !== 'image');
     const snapshots = segments.length > 0 ? await ref.messageStore.findMedia(messageId) : null;
-    const meta = segments.length > 0 ? await ref.messageStore.findMeta(messageId) : null;
+    const meta = await ref.messageStore.findMeta(messageId);
     const media = snapshots?.filter((element) => element.type !== 'image');
     const aligned =
         snapshots?.length === segments.length &&
@@ -136,6 +180,48 @@ export async function refreshMessageMedia(
                 index,
                 err instanceof Error ? err.message : String(err),
             );
+        }
+    }
+
+    const fileTarget = fileSegments.length > 0 ? resolveFileTarget(meta, event) : null;
+
+    if (fileTarget) {
+        for (const [index, segment] of fileSegments.entries()) {
+            const fileId = nonEmptyString(segment.data.file_id) || nonEmptyString(segment.data.id);
+
+            if (!fileId) {
+                continue;
+            }
+
+            const fileHash =
+                nonEmptyString(segment.data.file_hash) || nonEmptyString(segment.data.fileHash);
+            const busId = optionalPositiveBusId(
+                segment.data.busid ?? segment.data.bus_id ?? segment.data.busId,
+            );
+
+            try {
+                const url = await resolveRemoteFileUrl(
+                    ref.bridge,
+                    fileId,
+                    fileTarget.isGroup,
+                    fileTarget.targetId,
+                    { fileHash, busId },
+                );
+
+                if (url && url !== segment.data.url) {
+                    segment.data.url = url;
+                    changed = true;
+                }
+            } catch (err) {
+                // Refresh failure preserves this message's URL, never a different cached URL.
+                log.warn(
+                    '[get_msg] media URL refresh failed message_id=%d type=%s media_index=%d: %s',
+                    messageId,
+                    segment.type,
+                    index,
+                    err instanceof Error ? err.message : String(err),
+                );
+            }
         }
     }
 

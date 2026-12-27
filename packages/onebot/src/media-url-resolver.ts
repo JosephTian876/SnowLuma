@@ -25,6 +25,34 @@ export function resolveRemoteMediaUrl(
     return isGroup ? api.getVideoUrl(sessionId, node) : api.getPrivateVideoUrl(node);
 }
 
+export async function resolveRemoteFileUrl(
+    bridge: BridgeInterface,
+    fileId: string,
+    isGroup: boolean,
+    sessionId: number,
+    options?: { fileHash?: string; busId?: number },
+): Promise<string> {
+    if (!fileId) {
+        return '';
+    }
+
+    if (isGroup) {
+        if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+            return '';
+        }
+
+        return options?.busId !== undefined
+            ? await bridge.apis.groupFile.getUrl(sessionId, fileId, options.busId)
+            : await bridge.apis.groupFile.getUrl(sessionId, fileId);
+    }
+
+    if (!options?.fileHash) {
+        return '';
+    }
+
+    return await bridge.apis.groupFile.getPrivateUrl(sessionId, fileId, options.fileHash);
+}
+
 export class MediaUrlResolver {
     constructor(
         private readonly bridge: BridgeInterface,
@@ -54,18 +82,13 @@ export class MediaUrlResolver {
         sessionId: number,
     ): Promise<void> {
         if (element.type === 'file' && element.fileId) {
-            if (isGroup) {
-                element.url = await this.bridge.apis.groupFile.getUrl(sessionId, element.fileId);
-            } else if (element.fileHash) {
-                element.url = await this.bridge.apis.groupFile.getPrivateUrl(
-                    sessionId,
-                    element.fileId,
-                    element.fileHash,
-                );
-            } else {
-                element.url = '';
-            }
-
+            element.url = await resolveRemoteFileUrl(
+                this.bridge,
+                element.fileId,
+                isGroup,
+                sessionId,
+                { fileHash: element.fileHash },
+            );
             return;
         }
 

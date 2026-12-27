@@ -11030,7 +11030,7 @@ export const ACTIONS: CatalogAction[] = [
     "name": "get_msg",
     "aliases": [],
     "summary": "获取消息",
-    "returns": "消息事件对象（去除 post_type/self_id，附带 real_id）；逐个尝试刷新图片、语音和视频 URL，成功使用新地址，失败保留该段原地址并继续返回消息；地址更新时同步 raw_message。",
+    "returns": "消息事件对象（去除 post_type/self_id，附带 real_id）；逐个尝试刷新图片、语音、视频和文件 URL，成功使用新地址，失败保留该段原地址并继续返回消息；地址更新时同步 raw_message。",
     "returnsSchema": {
       "allOf": [
         {

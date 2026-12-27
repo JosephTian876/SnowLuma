@@ -4,6 +4,7 @@ import type { JsonObject, JsonValue } from './types';
 
 export type MessageMedia = Extract<MessageElement, { type: 'image' | 'record' | 'video' }>;
 export type StoredMediaSegment = JsonObject & { type: MessageMedia['type']; data: JsonObject };
+export type StoredFileSegment = JsonObject & { type: 'file'; data: JsonObject };
 
 export function isStoredMediaSegment(segment: JsonValue): segment is StoredMediaSegment {
     return (
@@ -11,6 +12,18 @@ export function isStoredMediaSegment(segment: JsonValue): segment is StoredMedia
         typeof segment === 'object' &&
         !Array.isArray(segment) &&
         (segment.type === 'image' || segment.type === 'record' || segment.type === 'video') &&
+        segment.data !== null &&
+        typeof segment.data === 'object' &&
+        !Array.isArray(segment.data)
+    );
+}
+
+export function isStoredFileSegment(segment: JsonValue): segment is StoredFileSegment {
+    return (
+        segment !== null &&
+        typeof segment === 'object' &&
+        !Array.isArray(segment) &&
+        segment.type === 'file' &&
         segment.data !== null &&
         typeof segment.data === 'object' &&
         !Array.isArray(segment.data)

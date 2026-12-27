@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { subscribeLogs, type LogEntry } from '@snowluma/common/logger';
-import { MediaUrlResolver } from '../src/media-url-resolver';
+import { MediaUrlResolver, resolveRemoteFileUrl } from '../src/media-url-resolver';
 import { RKeyCache } from '../src/instance-rkey';
 import type { MessageElement } from '@snowluma/protocol/events';
 
@@ -172,5 +172,20 @@ describe('MediaUrlResolver — short-circuits and resilience', () => {
         const out = await resolver.resolve(element, true, 12345);
         expect(rkey.resolveMediaUrl).toHaveBeenCalledOnce();
         expect(out).toBe('http://signed');
+    });
+});
+
+describe('resolveRemoteFileUrl', () => {
+    it('forwards an optional busId for group files and skips invalid group sessionId', async () => {
+        const bridge = makeBridge();
+        await expect(
+            resolveRemoteFileUrl(bridge as any, 'fid-1', true, 12345, { busId: 104 }),
+        ).resolves.toBe('http://group/file');
+        expect(bridge.apis.groupFile.getUrl).toHaveBeenCalledExactlyOnceWith(12345, 'fid-1', 104);
+
+        bridge.apis.groupFile.getUrl.mockClear();
+        await expect(resolveRemoteFileUrl(bridge as any, 'fid-1', true, 0)).resolves.toBe('');
+        await expect(resolveRemoteFileUrl(bridge as any, '', true, 12345)).resolves.toBe('');
+        expect(bridge.apis.groupFile.getUrl).not.toHaveBeenCalled();
     });
 });

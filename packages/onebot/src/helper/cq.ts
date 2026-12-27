@@ -32,10 +32,26 @@ export function segmentToCQ(seg: JsonObject): string {
         case 'poke':
             return `[CQ:poke,type=${data.type ?? 0}]`;
         case 'file':
-            return `[CQ:file,name=${cqEscape(String(data.name ?? ''))},size=${data.size ?? 0},id=${cqEscape(String(data.id ?? ''))},url=${cqEscape(String(data.url ?? ''))}]`;
+            return formatFileCQ(data);
         default:
             return `[CQ:${type}]`;
     }
+}
+
+function formatFileCQ(data: Record<string, unknown>): string {
+    const rawName =
+        data.name !== undefined && data.name !== null && data.name !== ''
+            ? data.name
+            : (data.file ?? '');
+    const rawSize =
+        data.size !== undefined && data.size !== null && data.size !== ''
+            ? data.size
+            : (data.file_size ?? 0);
+    const rawId =
+        data.id !== undefined && data.id !== null && data.id !== ''
+            ? data.id
+            : (data.file_id ?? '');
+    return `[CQ:file,name=${cqEscape(String(rawName))},size=${cqEscape(String(rawSize))},id=${cqEscape(String(rawId))},url=${cqEscape(String(data.url ?? ''))}]`;
 }
 
 export function segmentsToRawMessage(segments: JsonArray): string {

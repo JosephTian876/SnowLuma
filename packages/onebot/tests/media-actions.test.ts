@@ -6,6 +6,7 @@ import type { BridgeInterface } from '@snowluma/core/bridge-interface';
 import type { MessageElement } from '@snowluma/protocol/events';
 import { subscribeLogs, type LogEntry } from '@snowluma/common/logger';
 import { ApiHandler } from '../src/api-handler';
+import { parseFromCQString } from '../src/helper/cq';
 import { buildApiContext, type OneBotInstanceContext } from '../src/instance-context';
 import { getImageInfo, refreshMessageMedia } from '../src/modules/media-actions';
 import type { CachedImage, MediaStore } from '../src/media-store';
@@ -15,6 +16,8 @@ import type { JsonObject, MessageMeta } from '../src/types';
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
+    vi.useRealTimers();
+
     for (const cleanup of cleanups.splice(0).reverse()) {
         await cleanup();
     }
@@ -565,5 +568,109 @@ describe('refreshMessageMedia — file segments', () => {
                     '[CQ:file,name=sample.html,size=2048,id=/file-uuid-1,url=https://ftn.example/stale-token]',
             },
         });
+    });
+
+    it('preserves canonical-only file metadata and CQ-escapes special characters in refreshed URLs', async () => {
+        const freshUrl = 'http://c2c.example:80/dl?token=a&isthumb=0&tag=[1,2]';
+        const { ref, getPrivateUrl } = makeRefreshRef({
+            meta: makeMeta(false, 67890),
+            getPrivateUrl: vi.fn(async () => freshUrl),
+        });
+        const event: JsonObject = {
+            message_type: 'private',
+            user_id: 67890,
+            message: [
+                {
+                    type: 'file',
+                    data: {
+                        file: 'report,final[1].pdf',
+                        file_id: 'pfid-canonical',
+                        file_size: 8192,
+                        file_hash: 'hash-canonical',
+                        url: 'http://c2c.example:80/stale',
+                    },
+                },
+            ],
+            raw_message: '',
+        };
+
+        await refreshMessageMedia(ref, 105, event);
+
+        expect(getPrivateUrl).toHaveBeenCalledExactlyOnceWith(
+            67890,
+            'pfid-canonical',
+            'hash-canonical',
+        );
+        expect((event.message as JsonObject[])[0]).toMatchObject({
+            data: { url: freshUrl },
+        });
+        expect(event.raw_message).toBe(
+            '[CQ:file,name=report&#44;final&#91;1&#93;.pdf,size=8192,id=pfid-canonical,url=http://c2c.example:80/dl?token=a&amp;isthumb=0&amp;tag=&#91;1&#44;2&#93;]',
+        );
+        await expect(parseFromCQString(String(event.raw_message))).resolves.toEqual([
+            expect.objectContaining({
+                type: 'file',
+                fileId: 'pfid-canonical',
+                fileName: 'report,final[1].pdf',
+                fileSize: 8192,
+            }),
+        ]);
+    });
+
+    it('caps a hung group file URL RPC at 5s and preserves the original segment', async () => {
+        vi.useFakeTimers();
+        const hung = Promise.withResolvers<string>();
+        const getUrl = vi.fn(() => hung.promise);
+        const { ref } = makeRefreshRef({
+            meta: makeMeta(true, 20001),
+            getUrl,
+        });
+        const event: JsonObject = {
+            message_type: 'group',
+            group_id: 20001,
+            message: [
+                {
+                    type: 'file',
+                    data: {
+                        file: 'slow.bin',
+                        file_id: '/fid-hung',
+                        file_size: 1024,
+                        name: 'slow.bin',
+                        size: 1024,
+                        id: '/fid-hung',
+                        url: 'https://ftn.example/original-before-timeout',
+                    },
+                },
+            ],
+            raw_message:
+                '[CQ:file,name=slow.bin,size=1024,id=/fid-hung,url=https://ftn.example/original-before-timeout]',
+        };
+        const logs: LogEntry[] = [];
+        const unsubscribe = subscribeLogs((entry) => logs.push(entry));
+
+        try {
+            const pending = refreshMessageMedia(ref, 106, event);
+            await vi.advanceTimersByTimeAsync(5000);
+            await expect(pending).resolves.toBeUndefined();
+            // Late rejection after timeout must be absorbed cleanly without unhandledRejection.
+            hung.reject(new Error('late rpc failure'));
+            await Promise.resolve();
+        } finally {
+            unsubscribe();
+        }
+
+        expect(getUrl).toHaveBeenCalledExactlyOnceWith(20001, '/fid-hung');
+        expect((event.message as JsonObject[])[0]).toMatchObject({
+            data: { url: 'https://ftn.example/original-before-timeout' },
+        });
+        expect(event.raw_message).toBe(
+            '[CQ:file,name=slow.bin,size=1024,id=/fid-hung,url=https://ftn.example/original-before-timeout]',
+        );
+        expect(logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: expect.stringMatching(/type=file.*timed out after 5000ms/),
+            }),
+        );
     });
 });

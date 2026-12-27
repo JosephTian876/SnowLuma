@@ -12,6 +12,27 @@ import { pttTransKey, requestPttTransText } from './ptt-trans-waiter';
 import type { JsonObject } from '../types';
 
 const log = createLogger('OneBot');
+// Match GetPrivateFileUrl's 5s cap so a hung group-file RPC cannot stall get_msg for 30s.
+const FILE_URL_REFRESH_TIMEOUT_MS = 5000;
+
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    // Prevent a late rejection from becoming an unhandledRejection after timeout wins.
+    work.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref?.();
+    });
+
+    try {
+        return await Promise.race([work, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 function nonEmptyString(value: unknown): string {
     return typeof value === 'string' ? value.trim() : '';
@@ -200,12 +221,16 @@ export async function refreshMessageMedia(
             );
 
             try {
-                const url = await resolveRemoteFileUrl(
-                    ref.bridge,
-                    fileId,
-                    fileTarget.isGroup,
-                    fileTarget.targetId,
-                    { fileHash, busId },
+                const url = await withTimeout(
+                    resolveRemoteFileUrl(
+                        ref.bridge,
+                        fileId,
+                        fileTarget.isGroup,
+                        fileTarget.targetId,
+                        { fileHash, busId },
+                    ),
+                    FILE_URL_REFRESH_TIMEOUT_MS,
+                    'file URL refresh',
                 );
 
                 if (url && url !== segment.data.url) {

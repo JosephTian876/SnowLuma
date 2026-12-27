@@ -41,8 +41,15 @@ export async function resolveRemoteFileUrl(
             return '';
         }
 
-        return options?.busId !== undefined
-            ? await bridge.apis.groupFile.getUrl(sessionId, fileId, options.busId)
+        const busId =
+            typeof options?.busId === 'number' &&
+            Number.isSafeInteger(options.busId) &&
+            options.busId > 0
+                ? options.busId
+                : undefined;
+
+        return busId !== undefined
+            ? await bridge.apis.groupFile.getUrl(sessionId, fileId, busId)
             : await bridge.apis.groupFile.getUrl(sessionId, fileId);
     }
 

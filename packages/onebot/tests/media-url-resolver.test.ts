@@ -176,7 +176,7 @@ describe('MediaUrlResolver — short-circuits and resilience', () => {
 });
 
 describe('resolveRemoteFileUrl', () => {
-    it('forwards an optional busId for group files and skips invalid group sessionId', async () => {
+    it('forwards an optional positive busId for group files and skips invalid group sessionId', async () => {
         const bridge = makeBridge();
         await expect(
             resolveRemoteFileUrl(bridge as any, 'fid-1', true, 12345, { busId: 104 }),
@@ -188,4 +188,15 @@ describe('resolveRemoteFileUrl', () => {
         await expect(resolveRemoteFileUrl(bridge as any, '', true, 12345)).resolves.toBe('');
         expect(bridge.apis.groupFile.getUrl).not.toHaveBeenCalled();
     });
+
+    it.each([0, -102, Number.NaN, 1.5])(
+        'omits non-positive or non-integer busId (%s) so cachedBusId fallback is preserved',
+        async (invalidBusId) => {
+            const bridge = makeBridge();
+            await expect(
+                resolveRemoteFileUrl(bridge as any, 'fid-1', true, 12345, { busId: invalidBusId }),
+            ).resolves.toBe('http://group/file');
+            expect(bridge.apis.groupFile.getUrl).toHaveBeenCalledExactlyOnceWith(12345, 'fid-1');
+        },
+    );
 });

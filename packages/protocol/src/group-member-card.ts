@@ -58,6 +58,29 @@ export function decodeGroupMemberCard(bytes?: Uint8Array): string {
     return displayText(Buffer.concat(text));
 }
 
+/** A single malformed roster card must not abort the entire group member warmup. */
+export function decodeGroupRosterCard(
+    bytes?: Uint8Array,
+    context?: { groupId?: number; uin?: number },
+): string {
+    if (!bytes?.length) {
+        return '';
+    }
+
+    try {
+        return decodeGroupMemberCard(bytes);
+    } catch (error) {
+        log.warn(
+            'invalid group member roster card: group=%d uin=%d bytes=%d reason=%s',
+            context?.groupId ?? 0,
+            context?.uin ?? 0,
+            bytes.length,
+            error instanceof Error ? error.message : String(error),
+        );
+        return '';
+    }
+}
+
 /** A malformed optional display name must not discard the message itself. */
 export function decodeGroupDisplayName(group?: ResponseGrp): string | undefined {
     if (!group?.memberCard?.length) {

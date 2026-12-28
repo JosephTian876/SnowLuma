@@ -2078,17 +2078,21 @@ describe('HookSession — end-to-end receive health (#233)', () => {
         }
     });
 
-    it('becomes unhealthy only after an observed QQ heartbeat stays silent, then recovers on the next packet', async () => {
+    it('becomes unhealthy only after an observed QQ heartbeat stays silent past idle cadence, then recovers on the next packet', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
         const { ctx, healthChanges } = await startReceiveSession();
 
         try {
             firePacket(ctx, HEARTBEAT_CMD);
 
-            vi.advanceTimersByTime(90_000);
+            // Quiet QQ NT clients naturally wait up to ~240s between idle SsoHeartBeats.
+            vi.advanceTimersByTime(240_000);
             expect(ctx.session.receiveHealthy).toBe(true);
 
-            vi.advanceTimersByTime(15_000);
+            vi.advanceTimersByTime(30_000);
+            expect(ctx.session.receiveHealthy).toBe(true);
+
+            vi.advanceTimersByTime(30_000);
             expect(ctx.session.receiveHealthy).toBe(false);
             expect(healthChanges).toEqual([false]);
 
@@ -2126,8 +2130,8 @@ describe('HookSession — end-to-end receive health (#233)', () => {
         try {
             firePacket(ctx, HEARTBEAT_CMD);
 
-            vi.advanceTimersByTime(90_000);
-            vi.advanceTimersByTime(14_999);
+            vi.advanceTimersByTime(270_000);
+            vi.advanceTimersByTime(29_999);
             firePacket(ctx, HEARTBEAT_CMD, '10001', 2);
             vi.advanceTimersByTime(1);
 
@@ -2170,7 +2174,7 @@ describe('HookSession — end-to-end receive health (#233)', () => {
             expect(healthChanges).toEqual([]);
 
             firePacket(ctx, HEARTBEAT_CMD, '20002', 3);
-            vi.advanceTimersByTime(105_000);
+            vi.advanceTimersByTime(300_000);
 
             expect(ctx.session.receiveHealthy).toBe(false);
             expect(healthChanges).toEqual([false]);
@@ -2189,9 +2193,9 @@ describe('HookSession — end-to-end receive health (#233)', () => {
             firePacket(ctx, HEARTBEAT_CMD);
             onPacket.mockClear();
 
-            vi.advanceTimersByTime(80_000);
+            vi.advanceTimersByTime(200_000);
             firePacket(ctx, 'trpc.status.invalid-uin-probe', '0', 2);
-            vi.advanceTimersByTime(104_999);
+            vi.advanceTimersByTime(299_999);
 
             expect(ctx.session.receiveHealthy).toBe(true);
             expect(onPacket).not.toHaveBeenCalled();

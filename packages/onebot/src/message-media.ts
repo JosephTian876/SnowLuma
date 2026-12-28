@@ -1,6 +1,9 @@
+import { createLogger } from '@snowluma/common/logger';
 import type { MessageElement } from '@snowluma/protocol/events';
 import { serializeMediaInfo } from './media-store';
 import type { JsonObject, JsonValue } from './types';
+
+const log = createLogger('OneBot.MessageMedia');
 
 export type MessageMedia = Extract<MessageElement, { type: 'image' | 'record' | 'video' }>;
 export type StoredMediaSegment = JsonObject & { type: MessageMedia['type']; data: JsonObject };
@@ -156,35 +159,60 @@ export function parseMessageMedia(data: string): MessageMedia[] {
     return parsed as MessageMedia[];
 }
 
+export interface MergeMessageMediaResult {
+    media: string | null;
+    conflicted: boolean;
+}
+
 /** A repeated server representation may omit fields already learned from an
  * upload or earlier receive. Preserve those fields only for the same resource;
- * conflicting fingerprints or uncertain associations must not rewrite history.
+ * conflicting fingerprints or uncertain associations must not rewrite history
+ * or abort the live message pipeline.
  */
-export function mergeMessageMedia(previous: string | null, next: string | null): string | null {
+export function mergeMessageMediaWithStatus(
+    previous: string | null,
+    next: string | null,
+): MergeMessageMediaResult {
     if (!previous) {
-        return next;
+        return { media: next, conflicted: false };
     }
 
     if (previous === next) {
-        return previous;
+        return { media: previous, conflicted: false };
     }
 
     if (!next) {
-        throw new Error('message update is missing previously stored media metadata');
+        log.warn(
+            'message update omitted previously stored media metadata; preserving existing metadata',
+        );
+        return { media: previous, conflicted: true };
     }
 
     const oldMedia = parseMessageMedia(previous);
     const newMedia = parseMessageMedia(next);
 
     if (oldMedia.length !== newMedia.length) {
-        throw new Error('message media association changed');
+        log.warn(
+            'message update media count changed (stored=%d incoming=%d); preserving existing metadata',
+            oldMedia.length,
+            newMedia.length,
+        );
+        return { media: previous, conflicted: true };
     }
 
+    let conflicted = false;
     const merged = newMedia.map((media, index) => {
         const old = oldMedia[index]!;
 
         if (old.type !== media.type) {
-            throw new Error('message media association changed');
+            log.warn(
+                'message update media type changed at index=%d (stored=%s incoming=%s); preserving existing metadata',
+                index,
+                old.type,
+                media.type,
+            );
+            conflicted = true;
+            return old;
         }
 
         let matched = false;
@@ -195,7 +223,13 @@ export function mergeMessageMedia(previous: string | null, next: string | null):
             }
 
             if (old[field].toLowerCase() !== media[field].toLowerCase()) {
-                throw new Error('message update has conflicting media fingerprints');
+                log.warn(
+                    'message update has conflicting media %s at index=%d; preserving existing metadata',
+                    field,
+                    index,
+                );
+                conflicted = true;
+                return old;
             }
 
             matched = true;
@@ -206,12 +240,22 @@ export function mergeMessageMedia(previous: string | null, next: string | null):
         matched ||= media.type !== 'image' && !!old.fileId && old.fileId === media.fileId;
 
         if (!matched && JSON.stringify(old) !== JSON.stringify(media)) {
-            throw new Error('message update has an unverified media association');
+            log.warn(
+                'message update has an unverified media association at index=%d (type=%s); preserving existing metadata',
+                index,
+                media.type,
+            );
+            conflicted = true;
+            return old;
         }
 
         return mergeKnownMediaFields(old, media);
     });
-    return JSON.stringify(merged);
+    return { media: JSON.stringify(merged), conflicted };
+}
+
+export function mergeMessageMedia(previous: string | null, next: string | null): string | null {
+    return mergeMessageMediaWithStatus(previous, next).media;
 }
 
 function mergeKnownMediaFields(old: object, next: object): Record<string, unknown> {

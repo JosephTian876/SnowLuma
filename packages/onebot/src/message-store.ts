@@ -11,7 +11,7 @@ import {
 } from './private-quote';
 import { openSqliteDb } from './sqlite-open';
 import {
-    mergeMessageMedia,
+    mergeMessageMediaWithStatus,
     parseMessageMedia,
     serializeMessageMedia,
     snapshotMessageEvent,
@@ -42,7 +42,9 @@ export interface StoreHistoryEventOptions extends StoreEventOptions {
 export class MessageStore {
     private readonly db: SqliteDatabase;
     private stmtStoreEvent!: SqliteStatement;
+    private stmtReplaceEvent!: SqliteStatement;
     private stmtStoreMeta!: SqliteStatement;
+    private stmtReplaceMeta!: SqliteStatement;
     private stmtFindEvent!: SqliteStatement;
     private stmtFindMedia!: SqliteStatement;
     private stmtUpdateMedia!: SqliteStatement;
@@ -99,6 +101,25 @@ export class MessageStore {
            END`,
             );
 
+            this.stmtReplaceEvent = this.db.prepare(
+                `INSERT INTO messages
+         (message_hash, is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, data, media_data, classification_version)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 1)
+         ON CONFLICT(message_hash) DO UPDATE SET
+           is_group = excluded.is_group,
+           session_id = excluded.session_id,
+           sequence = excluded.sequence,
+           sequence_authoritative = excluded.sequence_authoritative,
+           event_name = excluded.event_name,
+           client_sequence = excluded.client_sequence,
+           private_direction = excluded.private_direction,
+           random = excluded.random,
+           timestamp = excluded.timestamp,
+           data = excluded.data,
+           media_data = excluded.media_data,
+           classification_version = excluded.classification_version`,
+            );
+
             this.stmtStoreMeta = this.db.prepare(
                 `INSERT INTO messages
          (message_hash, is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, classification_version)
@@ -116,12 +137,31 @@ export class MessageStore {
            classification_version = excluded.classification_version`,
             );
 
+            this.stmtReplaceMeta = this.db.prepare(
+                `INSERT INTO messages
+         (message_hash, is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, data, media_data, classification_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)
+         ON CONFLICT(message_hash) DO UPDATE SET
+           is_group = excluded.is_group,
+           session_id = excluded.session_id,
+           sequence = excluded.sequence,
+           sequence_authoritative = excluded.sequence_authoritative,
+           event_name = excluded.event_name,
+           client_sequence = excluded.client_sequence,
+           private_direction = excluded.private_direction,
+           random = excluded.random,
+           timestamp = excluded.timestamp,
+           data = NULL,
+           media_data = NULL,
+           classification_version = excluded.classification_version`,
+            );
+
             this.stmtFindEvent = this.db.prepare(
                 'SELECT data FROM messages WHERE message_hash = ? AND data IS NOT NULL',
             );
 
             this.stmtFindMedia = this.db.prepare(
-                'SELECT media_data FROM messages WHERE message_hash = ?',
+                'SELECT is_group, session_id, sequence, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
             );
             this.stmtUpdateMedia = this.db.prepare(
                 `UPDATE messages SET data = ?, media_data = ?
@@ -278,14 +318,32 @@ export class MessageStore {
             const json = JSON.stringify(event);
             const timestamp = toInt(event.time);
             const privateDirection = eventPrivateDirection(isGroup, event);
+            const eventClientSequence = toInt(event.message_seq);
+            const previous = (await this.stmtFindMedia.get(messageId)) as
+                MessageIdentityRow | undefined;
+            const isHashCollision =
+                previous !== undefined &&
+                isEventHashCollision(
+                    previous,
+                    isGroup,
+                    sessionId,
+                    sequence,
+                    privateDirection,
+                    eventClientSequence,
+                );
 
             if (privateDirection >= 0) {
-                const existing = (await this.stmtFindMeta.get(messageId)) as
-                    { client_sequence: number } | undefined;
-                const eventClientSequence = toInt(event.message_seq);
+                const matchedExistingClientSequence =
+                    !isHashCollision &&
+                    previous !== undefined &&
+                    previous.is_group === 0 &&
+                    previous.session_id === sessionId &&
+                    previous.client_sequence > 0
+                        ? previous.client_sequence
+                        : 0;
                 const clientSequence =
-                    existing?.client_sequence && existing.client_sequence > 0
-                        ? existing.client_sequence
+                    matchedExistingClientSequence > 0
+                        ? matchedExistingClientSequence
                         : eventClientSequence;
 
                 if (
@@ -297,7 +355,10 @@ export class MessageStore {
                         timestamp,
                     ))
                 ) {
-                    await this.stmtDeleteMessage.run(messageId);
+                    if (!isHashCollision) {
+                        await this.stmtDeleteMessage.run(messageId);
+                    }
+
                     log.debug(
                         'suppressed recalled private event: peer=%d clientSeq=%d self=%s messageId=%d',
                         sessionId,
@@ -309,24 +370,60 @@ export class MessageStore {
                 }
             }
 
-            const previous = (await this.stmtFindMedia.get(messageId)) as
-                { media_data: string | null } | undefined;
-            const media = mergeMessageMedia(
-                previous?.media_data ?? null,
-                serializeMessageMedia(event),
-            );
-            await this.stmtStoreEvent.run(
-                messageId,
-                isGroup ? 1 : 0,
-                sessionId,
-                sequence,
-                options.sequenceAuthoritative === false ? 0 : 1,
-                eventName,
-                privateDirection,
-                timestamp,
-                json,
-                media,
-            );
+            const nextMedia = serializeMessageMedia(event);
+
+            if (isHashCollision) {
+                log.warn(
+                    'message_hash collision on storeEvent: messageId=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); replacing stored row',
+                    messageId,
+                    previous.is_group,
+                    previous.session_id,
+                    previous.sequence,
+                    previous.client_sequence,
+                    isGroup ? 1 : 0,
+                    sessionId,
+                    sequence,
+                    eventClientSequence,
+                );
+                await this.stmtReplaceEvent.run(
+                    messageId,
+                    isGroup ? 1 : 0,
+                    sessionId,
+                    sequence,
+                    options.sequenceAuthoritative === false ? 0 : 1,
+                    eventName,
+                    privateDirection,
+                    timestamp,
+                    json,
+                    nextMedia,
+                );
+            } else {
+                const { media, conflicted } = mergeMessageMediaWithStatus(
+                    previous?.media_data ?? null,
+                    nextMedia,
+                );
+
+                if (conflicted) {
+                    log.warn(
+                        'preserving existing event and media due to media metadata conflict on storeEvent: messageId=%d',
+                        messageId,
+                    );
+                } else {
+                    await this.stmtStoreEvent.run(
+                        messageId,
+                        isGroup ? 1 : 0,
+                        sessionId,
+                        sequence,
+                        options.sequenceAuthoritative === false ? 0 : 1,
+                        eventName,
+                        privateDirection,
+                        timestamp,
+                        json,
+                        media,
+                    );
+                }
+            }
+
             return true;
         });
     }
@@ -343,10 +440,19 @@ export class MessageStore {
             await this.initialization;
             const previous = (await this.stmtFindMedia.get(messageId)) as
                 { media_data: string | null } | undefined;
-            const media = mergeMessageMedia(
+            const { media, conflicted } = mergeMessageMediaWithStatus(
                 previous?.media_data ?? null,
                 serializeMessageMedia(updated),
             );
+
+            if (conflicted) {
+                log.warn(
+                    'rejecting updateMedia due to media metadata conflict: messageId=%d',
+                    messageId,
+                );
+                return false;
+            }
+
             const result = await this.stmtUpdateMedia.run(
                 JSON.stringify(updated),
                 media,
@@ -382,6 +488,37 @@ export class MessageStore {
             }
 
             const privateDirection = encodePrivateDirection(meta.privateDirection);
+            const existing = (await this.stmtFindMedia.get(messageId)) as
+                MessageIdentityRow | undefined;
+            let isHashCollision =
+                existing !== undefined && isMetaHashCollision(existing, meta, privateDirection);
+
+            if (
+                isHashCollision &&
+                existing !== undefined &&
+                existing.is_group === 0 &&
+                !meta.isGroup &&
+                existing.private_direction === 1 &&
+                privateDirection === 1 &&
+                existing.session_id !== meta.targetId &&
+                existing.sequence === meta.sequence &&
+                existing.client_sequence === meta.clientSequence &&
+                (existing.sequence > 0 || existing.client_sequence > 0)
+            ) {
+                const row = (await this.stmtFindEvent.get(messageId)) as
+                    { data: string } | undefined;
+
+                if (
+                    isLegacySelfKeyedOutgoingEquivalence(
+                        existing,
+                        meta,
+                        privateDirection,
+                        row?.data ?? null,
+                    )
+                ) {
+                    isHashCollision = false;
+                }
+            }
 
             if (
                 !meta.isGroup &&
@@ -394,7 +531,10 @@ export class MessageStore {
                     meta.timestamp,
                 ))
             ) {
-                await this.stmtDeleteMessage.run(messageId);
+                if (!isHashCollision) {
+                    await this.stmtDeleteMessage.run(messageId);
+                }
+
                 log.debug(
                     'suppressed recalled private meta: peer=%d clientSeq=%d self=%s messageId=%d',
                     meta.targetId,
@@ -405,18 +545,45 @@ export class MessageStore {
                 return;
             }
 
-            await this.stmtStoreMeta.run(
-                messageId,
-                meta.isGroup ? 1 : 0,
-                meta.targetId,
-                meta.sequence,
-                meta.sequenceAuthoritative === false ? 0 : 1,
-                meta.eventName,
-                meta.clientSequence,
-                privateDirection,
-                meta.random,
-                meta.timestamp,
-            );
+            if (isHashCollision && existing) {
+                log.warn(
+                    'message_hash collision on storeMeta: messageId=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); clearing stale event and media',
+                    messageId,
+                    existing.is_group,
+                    existing.session_id,
+                    existing.sequence,
+                    existing.client_sequence,
+                    meta.isGroup ? 1 : 0,
+                    meta.targetId,
+                    meta.sequence,
+                    meta.clientSequence,
+                );
+                await this.stmtReplaceMeta.run(
+                    messageId,
+                    meta.isGroup ? 1 : 0,
+                    meta.targetId,
+                    meta.sequence,
+                    meta.sequenceAuthoritative === false ? 0 : 1,
+                    meta.eventName,
+                    meta.clientSequence,
+                    privateDirection,
+                    meta.random,
+                    meta.timestamp,
+                );
+            } else {
+                await this.stmtStoreMeta.run(
+                    messageId,
+                    meta.isGroup ? 1 : 0,
+                    meta.targetId,
+                    meta.sequence,
+                    meta.sequenceAuthoritative === false ? 0 : 1,
+                    meta.eventName,
+                    meta.clientSequence,
+                    privateDirection,
+                    meta.random,
+                    meta.timestamp,
+                );
+            }
         });
     }
 
@@ -994,6 +1161,187 @@ export class MessageStore {
         if (!messagesTableExists) {
             await createMessageStoreIndexes(this.db);
         }
+    }
+}
+
+interface MessageIdentityRow {
+    is_group: number;
+    session_id: number;
+    sequence: number;
+    client_sequence: number;
+    private_direction: number;
+    media_data: string | null;
+}
+
+function isPrivateEventSequenceMatch(
+    previous: Pick<MessageIdentityRow, 'sequence' | 'client_sequence'>,
+    sequence: number,
+    eventClientSequence: number,
+): boolean {
+    if (previous.sequence > 0 && sequence > 0) {
+        if (sequence === previous.sequence) {
+            return true;
+        }
+
+        // Live friend/self-sent paths store `ntMsgSeq` in `messages.sequence` via
+        // `storeMeta()` while `cacheMessageEvent()` passes `clientSeq` as `sequence`.
+        if (previous.client_sequence > 0 && sequence === previous.client_sequence) {
+            return true;
+        }
+
+        return false;
+    }
+
+    if (previous.client_sequence > 0) {
+        if (eventClientSequence > 0) {
+            return eventClientSequence === previous.client_sequence;
+        }
+
+        if (sequence > 0) {
+            return sequence === previous.client_sequence;
+        }
+    }
+
+    return true;
+}
+
+function isEventHashCollision(
+    previous: MessageIdentityRow,
+    isGroup: boolean,
+    sessionId: number,
+    sequence: number,
+    privateDirection: number,
+    eventClientSequence: number,
+): boolean {
+    if (previous.is_group !== (isGroup ? 1 : 0) || previous.session_id !== sessionId) {
+        return true;
+    }
+
+    if (isGroup) {
+        return previous.sequence > 0 && sequence > 0 && previous.sequence !== sequence;
+    }
+
+    if (
+        previous.private_direction >= 0 &&
+        privateDirection >= 0 &&
+        previous.private_direction !== privateDirection
+    ) {
+        return true;
+    }
+
+    return !isPrivateEventSequenceMatch(previous, sequence, eventClientSequence);
+}
+
+function isMetaHashCollision(
+    existing: MessageIdentityRow,
+    meta: MessageMeta,
+    incomingDirection: number,
+): boolean {
+    if (existing.is_group !== (meta.isGroup ? 1 : 0) || existing.session_id !== meta.targetId) {
+        return true;
+    }
+
+    if (meta.isGroup) {
+        return existing.sequence > 0 && meta.sequence > 0 && existing.sequence !== meta.sequence;
+    }
+
+    if (
+        existing.private_direction >= 0 &&
+        incomingDirection >= 0 &&
+        existing.private_direction !== incomingDirection
+    ) {
+        return true;
+    }
+
+    if (existing.sequence > 0 && meta.sequence > 0) {
+        // Conversation-wide NT sequence uniquely identifies a private message in a session.
+        if (existing.sequence === meta.sequence) {
+            return false;
+        }
+
+        // If the existing row was created by `storeEvent()` before `storeMeta()`,
+        // its `sequence` holds `clientSeq` and `client_sequence` is 0.
+        if (
+            existing.client_sequence === 0 &&
+            meta.clientSequence > 0 &&
+            existing.sequence === meta.clientSequence
+        ) {
+            return false;
+        }
+
+        return true;
+    }
+
+    if (
+        existing.client_sequence > 0 &&
+        meta.clientSequence > 0 &&
+        existing.client_sequence !== meta.clientSequence
+    ) {
+        return true;
+    }
+
+    if (
+        existing.sequence > 0 &&
+        existing.client_sequence === 0 &&
+        meta.sequence === 0 &&
+        meta.clientSequence > 0 &&
+        existing.sequence !== meta.clientSequence
+    ) {
+        return true;
+    }
+
+    if (
+        existing.sequence === 0 &&
+        existing.client_sequence > 0 &&
+        meta.sequence > 0 &&
+        meta.clientSequence === 0 &&
+        existing.client_sequence !== meta.sequence
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
+function isLegacySelfKeyedOutgoingEquivalence(
+    existing: MessageIdentityRow,
+    meta: MessageMeta,
+    incomingDirection: number,
+    existingData: string | null,
+): boolean {
+    if (
+        existing.is_group !== 0 ||
+        meta.isGroup ||
+        existing.private_direction !== 1 ||
+        incomingDirection !== 1 ||
+        existing.sequence !== meta.sequence ||
+        existing.client_sequence !== meta.clientSequence ||
+        (existing.sequence <= 0 && existing.client_sequence <= 0) ||
+        !existingData
+    ) {
+        return false;
+    }
+
+    try {
+        const parsed = JSON.parse(existingData) as JsonObject;
+
+        if (parsed.post_type !== 'message_sent' || parsed.message_type !== 'private') {
+            return false;
+        }
+
+        const userId = toInt(parsed.user_id);
+        const targetId = toInt(parsed.target_id);
+
+        if (userId <= 0 || targetId <= 0) {
+            return false;
+        }
+
+        return (
+            (existing.session_id === userId && meta.targetId === targetId) ||
+            (existing.session_id === targetId && meta.targetId === userId)
+        );
+    } catch {
+        return false;
     }
 }
 

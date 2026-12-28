@@ -483,7 +483,7 @@ describe('image history (#659)', () => {
     it('repairs incoming private media under its existing message identity', async () => {
         const f = fixture(false);
         const { ref, handler } = await f.open();
-        await saveIncomplete(ref, false);
+        const existing = (await saveIncomplete(ref, false))!;
         const source = f.historyMessage as FriendMessage;
         source.senderUin = peer;
         delete source.peerUin;
@@ -496,7 +496,7 @@ describe('image history (#659)', () => {
             peer,
         );
         const event = {
-            ...(await ref.messageStore.findEvent(legacyId))!,
+            ...existing,
             user_id: peer,
             post_type: 'message',
             message,

@@ -716,7 +716,7 @@ describe('HookManager receive-health wiring (#233)', () => {
                 uin: '10001',
                 body: Buffer.alloc(0),
             });
-            vi.advanceTimersByTime(105_000);
+            vi.advanceTimersByTime(300_000);
 
             expect(ctx.bridgeManager.onPidReceiveHealthChanged).toHaveBeenCalledWith(4242, false);
 

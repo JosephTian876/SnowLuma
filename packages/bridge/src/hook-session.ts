@@ -34,10 +34,15 @@ type InitialConnectionWatch = {
 /** QQ emits this response periodically while its MSF receive path is healthy.
  *  Seeing it once arms the watchdog; before that, silence is UNKNOWN rather
  *  than unhealthy so QQ versions that do not expose this command cannot be
- *  false-flagged. Any later recv packet proves the same end-to-end path. */
+ *  false-flagged. Any later recv packet proves the same end-to-end path.
+ *
+ *  Quiet Windows NTQQ clients naturally space idle SsoHeartBeat responses up
+ *  to ~3–4 minutes (~240s) when no group/private messages arrive. Keep the
+ *  stale window comfortably above that cadence (270s + 30s confirm = 300s) so
+ *  quiet bots do not false-alarm while truly dead receive hooks still trip. */
 const QQ_RECV_HEARTBEAT_CMD = 'trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat';
-const RECEIVE_STALE_AFTER_MS = 90_000;
-const RECEIVE_STALE_CONFIRM_MS = 15_000;
+export const RECEIVE_STALE_AFTER_MS = 270_000;
+export const RECEIVE_STALE_CONFIRM_MS = 30_000;
 
 export type HookSessionDeps = {
     injector: {
@@ -1313,7 +1318,7 @@ export class HookSession extends EventEmitter {
             }
 
             // A delayed event loop (notably system sleep/resume) lands here long
-            // after the nominal 90s deadline. Do not flip health immediately: give
+            // after the nominal stale deadline. Do not flip health immediately: give
             // the real QQ heartbeat one short confirmation window to arrive.
             this.receiveWatchTimer = setTimeout(() => {
                 this.receiveWatchTimer = null;

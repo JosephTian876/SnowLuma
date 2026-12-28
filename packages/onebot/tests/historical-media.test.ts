@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { subscribeLogs, type LogEntry } from '@snowluma/common/logger';
 import type { MessageElement } from '@snowluma/protocol/events';
 import {
     convertEvent,
@@ -12,6 +13,12 @@ import {
 import { MediaIndexer } from '../src/media-indexer';
 import { MediaStore, MEDIA_DATA_MAX_CHARS } from '../src/media-store';
 import { migrateLegacyMedia } from '../src/media-store-migration';
+import {
+    GROUP_MESSAGE_EVENT,
+    PRIVATE_MESSAGE_EVENT,
+    PRIVATE_NT_MESSAGE_EVENT,
+    PRIVATE_SENT_MESSAGE_EVENT,
+} from '../src/message-id';
 import { MessageStore } from '../src/message-store';
 import type { OneBotInstanceContext } from '../src/instance-context';
 import { forwardSingleMessage, sendGroupForwardMessage } from '../src/modules/message-actions';
@@ -259,7 +266,7 @@ describe('durable historical media', () => {
         }
     });
 
-    it('preserves complete metadata across an incomplete repeat and rejects conflicting resources', async () => {
+    it('preserves complete metadata across an incomplete repeat and preserves verified metadata on conflicting resources', async () => {
         const { dbPath } = location();
         let messages = new MessageStore(dbPath);
         await messages.initialization;
@@ -280,7 +287,14 @@ describe('durable historical media', () => {
             width: 0,
             height: 0,
         });
-        await expect(save({ ...complete, md5Hex: 'cc'.repeat(16) })).rejects.toThrow('conflicting');
+        // Conflicting fingerprint on the same message must not throw or corrupt stored media
+        await expect(save({ ...complete, md5Hex: 'cc'.repeat(16) })).resolves.toBeUndefined();
+        // Omitted media metadata on a repeated update (no mediaSnapshot attached) must preserve stored media
+        await expect(
+            messages.storeEvent(42, true, 123, 1, 'GroupMessage', {
+                message: [{ type: 'image', data: { file: image.file } }],
+            }),
+        ).resolves.toBe(true);
         await media.close();
         await messages.close();
         messages = new MessageStore(dbPath);
@@ -293,6 +307,837 @@ describe('durable historical media', () => {
             await forwardSingleMessage(ref, 42, { groupId: 999 });
             expect(sendGroup).toHaveBeenCalledWith(999, [
                 expect.objectContaining({
+                    md5Hex: image.md5Hex,
+                    sha1Hex: image.sha1Hex,
+                    width: image.width,
+                    height: image.height,
+                }),
+            ]);
+        } finally {
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('replaces media cleanly on 32-bit message_hash collision across distinct messages', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+
+        try {
+            const imgSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: image.file }],
+                true,
+                123,
+            );
+            await messages.storeEvent(42, true, 123, 10, GROUP_MESSAGE_EVENT, { message: imgSegs });
+
+            // Different group/sequence colliding on messageId=42 with a plain text message
+            await expect(
+                messages.storeEvent(42, true, 456, 99, GROUP_MESSAGE_EVENT, {
+                    message: [{ type: 'text', data: { text: 'plain colliding text' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMedia(42)).toBeNull();
+
+            // Another collision with a different image replaces stored media cleanly without throwing
+            const otherImgSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, md5Hex: 'cc'.repeat(16), fileId: 'other.png' }],
+                true,
+                789,
+            );
+            await expect(
+                messages.storeEvent(42, true, 789, 200, GROUP_MESSAGE_EVENT, {
+                    message: otherImgSegs,
+                }),
+            ).resolves.toBe(true);
+            expect((await messages.findMedia(42))?.[0]?.md5Hex).toBe('cc'.repeat(16));
+        } finally {
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('matches private client_sequence without false collision warnings when ntMsgSeq differs from clientSeq', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+        const logs: LogEntry[] = [];
+        const unsubscribe = subscribeLogs((entry) => logs.push(entry));
+
+        try {
+            // Live incoming friend message: storeMeta saves ntMsgSeq=63214 & clientSeq=32743,
+            // then cacheMessageEvent calls storeEvent with sequence=clientSeq (32743).
+            const incomingImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, isGroup: false, sessionId: 20002, fileId: image.file }],
+                false,
+                20002,
+            );
+            await messages.storeMeta(42, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 63214,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 32743,
+                privateDirection: 'incoming',
+                random: 77,
+                timestamp: 1700000100,
+            });
+            await expect(
+                messages.storeEvent(42, false, 20002, 32743, PRIVATE_MESSAGE_EVENT, {
+                    time: 1700000100,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    message_id: 42,
+                    message_seq: 32743,
+                    user_id: 20002,
+                    message: incomingImg,
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMeta(42)).toMatchObject({
+                isGroup: false,
+                targetId: 20002,
+                sequence: 63214,
+                clientSequence: 32743,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                privateDirection: 'incoming',
+                random: 77,
+            });
+            expect((await messages.findMedia(42))?.[0]).toMatchObject({
+                md5Hex: image.md5Hex,
+                sha1Hex: image.sha1Hex,
+                width: image.width,
+                height: image.height,
+            });
+
+            // Self-sent private media echo: finalizeSend stores rich upload metadata with ntMsgSeq=682,
+            // then server echo arrives through cacheMessageEvent with sequence=clientSeq and omits dimensions/sha1.
+            const uploadImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, isGroup: false, sessionId: 20002, fileId: image.file }],
+                false,
+                20002,
+            );
+            const incompleteEchoImg = await elementsToOneBotSegments(
+                converter(media),
+                [
+                    {
+                        type: 'image',
+                        fileId: image.file,
+                        md5Hex: image.md5Hex,
+                        width: 0,
+                        height: 0,
+                    },
+                ],
+                false,
+                20002,
+            );
+            await messages.storeMeta(43, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 682,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 201616628,
+                privateDirection: 'outgoing',
+                random: 88,
+                timestamp: 1700000200,
+            });
+            await messages.storeEvent(43, false, 20002, 682, PRIVATE_NT_MESSAGE_EVENT, {
+                time: 1700000200,
+                post_type: 'message_sent',
+                message_type: 'private',
+                sub_type: 'friend',
+                message_id: 43,
+                message_seq: 201616628,
+                user_id: 10001,
+                target_id: 20002,
+                message: uploadImg,
+            });
+
+            // Echo 1: storeEvent passes matching clientSeq directly without overwriting upload metadata
+            await messages.storeEvent(43, false, 20002, 201616628, PRIVATE_SENT_MESSAGE_EVENT, {
+                time: 1700000200,
+                post_type: 'message_sent',
+                message_type: 'private',
+                sub_type: 'friend',
+                message_id: 43,
+                message_seq: 201616628,
+                user_id: 10001,
+                target_id: 20002,
+                message: incompleteEchoImg,
+            });
+            expect((await messages.findMedia(43))?.[0]).toMatchObject({
+                md5Hex: image.md5Hex,
+                sha1Hex: image.sha1Hex,
+                width: image.width,
+                height: image.height,
+            });
+
+            // Echo 2: QQ echo reassigns clientSeq=27892 while keeping matching ntMsgSeq=682
+            await messages.storeMeta(43, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 682,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 27892,
+                privateDirection: 'outgoing',
+                random: 88,
+                timestamp: 1700000200,
+            });
+            await messages.storeEvent(43, false, 20002, 27892, PRIVATE_SENT_MESSAGE_EVENT, {
+                time: 1700000200,
+                post_type: 'message_sent',
+                message_type: 'private',
+                sub_type: 'friend',
+                message_id: 43,
+                message_seq: 27892,
+                user_id: 10001,
+                target_id: 20002,
+                message: incompleteEchoImg,
+            });
+            expect((await messages.findMedia(43))?.[0]).toMatchObject({
+                md5Hex: image.md5Hex,
+                sha1Hex: image.sha1Hex,
+                width: image.width,
+                height: image.height,
+            });
+            expect(await messages.findMeta(43)).toMatchObject({
+                sequence: 682,
+                clientSequence: 27892,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+            });
+
+            const collisionWarns = logs.filter(
+                (entry) =>
+                    entry.level === 'warn' && entry.message.includes('message_hash collision'),
+            );
+            expect(collisionWarns).toEqual([]);
+        } finally {
+            unsubscribe();
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('clears stale event and media when storeMeta encounters a cross-chat message_hash collision before storeEvent', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+        const logs: LogEntry[] = [];
+        const unsubscribe = subscribeLogs((entry) => logs.push(entry));
+
+        try {
+            // Message A in Group 123 with an image
+            const groupAImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: 'group-a.png', md5Hex: 'aa'.repeat(16) }],
+                true,
+                123,
+            );
+            await messages.storeMeta(42, {
+                isGroup: true,
+                targetId: 123,
+                sequence: 10,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 11,
+                timestamp: 1700000100,
+            });
+            await messages.storeEvent(42, true, 123, 10, GROUP_MESSAGE_EVENT, {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                message_id: 42,
+                message_seq: 10,
+                message: groupAImg,
+            });
+            expect((await messages.findMedia(42))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+
+            // Message B in Group 456 (plain text) collides on messageId=42 via production storeMeta -> storeEvent
+            await messages.storeMeta(42, {
+                isGroup: true,
+                targetId: 456,
+                sequence: 99,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 22,
+                timestamp: 1700000200,
+            });
+            // Stale Group 123 event & media must already be cleared by storeMeta
+            expect(await messages.findEvent(42)).toBeNull();
+            expect(await messages.findMedia(42)).toBeNull();
+
+            await messages.storeEvent(42, true, 456, 99, GROUP_MESSAGE_EVENT, {
+                time: 1700000200,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 456,
+                message_id: 42,
+                message_seq: 99,
+                message: [{ type: 'text', data: { text: 'plain colliding group text' } }],
+            });
+            expect(await messages.findMedia(42)).toBeNull();
+
+            // Message C in Group 456 (with image cc...) followed by colliding private Peer 789 image (dd...)
+            const groupBImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: 'group-b.png', md5Hex: 'cc'.repeat(16) }],
+                true,
+                456,
+            );
+            await messages.storeMeta(42, {
+                isGroup: true,
+                targetId: 456,
+                sequence: 100,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 33,
+                timestamp: 1700000300,
+            });
+            await messages.storeEvent(42, true, 456, 100, GROUP_MESSAGE_EVENT, {
+                time: 1700000300,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 456,
+                message_id: 42,
+                message_seq: 100,
+                message: groupBImg,
+            });
+            expect((await messages.findMedia(42))?.[0]?.md5Hex).toBe('cc'.repeat(16));
+
+            const privateImg = await elementsToOneBotSegments(
+                converter(media),
+                [
+                    {
+                        type: 'image',
+                        ...image,
+                        isGroup: false,
+                        sessionId: 789,
+                        fileId: 'peer-c.png',
+                        md5Hex: 'dd'.repeat(16),
+                    },
+                ],
+                false,
+                789,
+            );
+            await messages.storeMeta(42, {
+                isGroup: false,
+                targetId: 789,
+                sequence: 5000,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 77,
+                privateDirection: 'incoming',
+                random: 44,
+                timestamp: 1700000400,
+            });
+            await messages.storeEvent(42, false, 789, 77, PRIVATE_MESSAGE_EVENT, {
+                time: 1700000400,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 789,
+                message_id: 42,
+                message_seq: 77,
+                message: privateImg,
+            });
+            expect((await messages.findMedia(42))?.[0]?.md5Hex).toBe('dd'.repeat(16));
+            expect(await messages.findMeta(42)).toMatchObject({
+                isGroup: false,
+                targetId: 789,
+                sequence: 5000,
+                clientSequence: 77,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                privateDirection: 'incoming',
+                random: 44,
+            });
+
+            const metaCollisionWarns = logs.filter(
+                (entry) =>
+                    entry.level === 'warn' &&
+                    entry.message.includes('message_hash collision on storeMeta'),
+            );
+            expect(metaCollisionWarns).toHaveLength(3);
+        } finally {
+            unsubscribe();
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('replaces collided rows cleanly on direct private storeEvent without hybrid metadata or cross-peer recall bleed', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+
+        try {
+            // 1. Direct private storeEvent colliding on a prior group row must not leave a hybrid row
+            const groupImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: 'old-group.png' }],
+                true,
+                123,
+            );
+            await messages.storeMeta(42, {
+                isGroup: true,
+                targetId: 123,
+                sequence: 10,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 55,
+                random: 777,
+                timestamp: 1700000100,
+            });
+            await messages.storeEvent(42, true, 123, 10, GROUP_MESSAGE_EVENT, {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                message_id: 42,
+                message_seq: 10,
+                message: groupImg,
+            });
+
+            await expect(
+                messages.storeEvent(42, false, 456, 500, PRIVATE_MESSAGE_EVENT, {
+                    time: 1700000300,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 456,
+                    message_id: 42,
+                    message_seq: 500,
+                    message: [{ type: 'text', data: { text: 'colliding private text' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMeta(42)).toEqual({
+                isGroup: false,
+                targetId: 456,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 0,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700000300,
+            });
+            expect(await messages.findMedia(42)).toBeNull();
+
+            // 2. Colliding private storeEvent must not read another peer's client_sequence for recall checks
+            await messages.storeMeta(44, {
+                isGroup: false,
+                targetId: 111,
+                sequence: 1000,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 999,
+                privateDirection: 'incoming',
+                random: 1111,
+                timestamp: 1700000100,
+            });
+            // Peer 222 recalled clientSequence=999 (matching Peer 111's row), NOT 500
+            await messages.recordPrivateRecall(222, 999, false, 1700000500);
+
+            await expect(
+                messages.storeEvent(44, false, 222, 500, PRIVATE_MESSAGE_EVENT, {
+                    time: 1700000400,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 222,
+                    message_id: 44,
+                    message_seq: 500,
+                    message: [{ type: 'text', data: { text: 'peer 222 valid message' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMeta(44)).toEqual({
+                isGroup: false,
+                targetId: 222,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 0,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700000400,
+            });
+
+            // 3. Suppressing a recalled colliding private message must NOT delete an unrelated occupant's row
+            await messages.storeMeta(45, {
+                isGroup: true,
+                targetId: 123,
+                sequence: 88,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 888,
+                timestamp: 1700000100,
+            });
+            await messages.storeEvent(45, true, 123, 88, GROUP_MESSAGE_EVENT, {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                message_id: 45,
+                message_seq: 88,
+                message: groupImg,
+            });
+            await messages.recordPrivateRecall(222, 500, false, 1700000500);
+
+            await messages.storeMeta(45, {
+                isGroup: false,
+                targetId: 222,
+                sequence: 2000,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 500,
+                privateDirection: 'incoming',
+                random: 2222,
+                timestamp: 1700000400,
+            });
+            await expect(
+                messages.storeEvent(45, false, 222, 500, PRIVATE_MESSAGE_EVENT, {
+                    time: 1700000400,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 222,
+                    message_id: 45,
+                    message_seq: 500,
+                    message: [{ type: 'text', data: { text: 'recalled colliding private' } }],
+                }),
+            ).resolves.toBe(false);
+            // Group 123's innocent message at messageId=45 must survive untouched
+            expect(await messages.findMeta(45)).toMatchObject({
+                isGroup: true,
+                targetId: 123,
+                sequence: 88,
+                eventName: GROUP_MESSAGE_EVENT,
+            });
+            expect((await messages.findMedia(45))?.[0]?.md5Hex).toBe(image.md5Hex);
+        } finally {
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('rejects updateMedia when updated event conflicts with or strips stored media metadata', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+
+        try {
+            const imgSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: image.file }],
+                true,
+                123,
+            );
+            const originalEvent = {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                message_id: 46,
+                message_seq: 12,
+                message: imgSegs,
+            };
+            await messages.storeEvent(46, true, 123, 12, GROUP_MESSAGE_EVENT, originalEvent);
+            const expected = (await messages.findEvent(46))!;
+
+            // Conflicting fingerprint must be rejected without drifting data vs media_data
+            const conflictingSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, md5Hex: 'cc'.repeat(16), fileId: image.file }],
+                true,
+                123,
+            );
+            await expect(
+                messages.updateMedia(46, expected, { ...expected, message: conflictingSegs }),
+            ).resolves.toBe(false);
+            expect(await messages.findEvent(46)).toEqual(expected);
+            expect((await messages.findMedia(46))?.[0]?.md5Hex).toBe(image.md5Hex);
+
+            // Stripping media metadata must also be rejected cleanly
+            await expect(
+                messages.updateMedia(46, expected, {
+                    ...expected,
+                    message: [{ type: 'text', data: { text: 'stripped media' } }],
+                }),
+            ).resolves.toBe(false);
+            expect(await messages.findEvent(46)).toEqual(expected);
+            expect((await messages.findMedia(46))?.[0]?.md5Hex).toBe(image.md5Hex);
+        } finally {
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('detects opposite-direction private storeMeta collisions even when sequence matches', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+        const logs: LogEntry[] = [];
+        const unsubscribe = subscribeLogs((entry) => logs.push(entry));
+
+        try {
+            const incomingImg = await elementsToOneBotSegments(
+                converter(media),
+                [
+                    {
+                        type: 'image',
+                        ...image,
+                        isGroup: false,
+                        sessionId: 20002,
+                        fileId: 'incoming-peer.png',
+                        md5Hex: 'aa'.repeat(16),
+                    },
+                ],
+                false,
+                20002,
+            );
+
+            // 1. Normal replacement: existing incoming row (sequence=500, client_sequence=0)
+            // collides with outgoing storeMeta sharing sequence=500 for the same peer.
+            await messages.storeEvent(47, false, 20002, 500, PRIVATE_MESSAGE_EVENT, {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20002,
+                message_id: 47,
+                message_seq: 500,
+                message: incomingImg,
+            });
+            expect((await messages.findMedia(47))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+
+            await messages.storeMeta(47, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 777,
+                privateDirection: 'outgoing',
+                random: 99,
+                timestamp: 1700000200,
+            });
+
+            // Stale incoming data & media must be cleared by stmtReplaceMeta
+            expect(await messages.findEvent(47)).toBeNull();
+            expect(await messages.findMedia(47)).toBeNull();
+            expect(await messages.findMeta(47)).toMatchObject({
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                clientSequence: 777,
+                privateDirection: 'outgoing',
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                random: 99,
+            });
+
+            await expect(
+                messages.storeEvent(47, false, 20002, 777, PRIVATE_SENT_MESSAGE_EVENT, {
+                    time: 1700000200,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: 20002,
+                    message_id: 47,
+                    message_seq: 777,
+                    message: [{ type: 'text', data: { text: 'colliding outgoing text' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMedia(47)).toBeNull();
+            expect((await messages.findEvent(47))?.post_type).toBe('message_sent');
+
+            // 2. Recalled-meta occupant survival: recalled colliding outgoing storeMeta with
+            // same sequence=500 must NOT delete peer 20002's innocent incoming row.
+            const incomingEvent48 = {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20002,
+                message_id: 48,
+                message_seq: 500,
+                message: incomingImg,
+            };
+            await messages.storeEvent(
+                48,
+                false,
+                20002,
+                500,
+                PRIVATE_MESSAGE_EVENT,
+                incomingEvent48,
+            );
+            const savedIncomingEvent48 = (await messages.findEvent(48))!;
+            await messages.recordPrivateRecall(20002, 777, true, 1700000500);
+
+            await messages.storeMeta(48, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 777,
+                privateDirection: 'outgoing',
+                random: 101,
+                timestamp: 1700000400,
+            });
+            await expect(
+                messages.storeEvent(48, false, 20002, 777, PRIVATE_SENT_MESSAGE_EVENT, {
+                    time: 1700000400,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: 20002,
+                    message_id: 48,
+                    message_seq: 777,
+                    message: [{ type: 'text', data: { text: 'recalled outgoing collision' } }],
+                }),
+            ).resolves.toBe(false);
+
+            expect(await messages.findMeta(48)).toMatchObject({
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                privateDirection: 'incoming',
+                eventName: PRIVATE_MESSAGE_EVENT,
+            });
+            expect(await messages.findEvent(48)).toEqual(savedIncomingEvent48);
+            expect((await messages.findMedia(48))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+
+            const metaCollisionWarns = logs.filter(
+                (entry) =>
+                    entry.level === 'warn' &&
+                    entry.message.includes('message_hash collision on storeMeta'),
+            );
+            expect(metaCollisionWarns).toHaveLength(1);
+        } finally {
+            unsubscribe();
+            await media.close();
+            await messages.close();
+        }
+    });
+
+    it('keeps stored event data and media_data aligned on conflicting or media-stripped storeEvent repeats', async () => {
+        const { dbPath } = location();
+        const messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+
+        try {
+            const imgSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: image.file }],
+                true,
+                123,
+            );
+            const originalInput = {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                user_id: 456,
+                message_id: 49,
+                message_seq: 15,
+                message: imgSegs,
+            };
+            await expect(
+                messages.storeEvent(49, true, 123, 15, GROUP_MESSAGE_EVENT, originalInput),
+            ).resolves.toBe(true);
+            const expectedEvent = (await messages.findEvent(49))!;
+            const expectedMedia = (await messages.findMedia(49))!;
+
+            // 1. Conflicting fingerprint on the same message preserves existing data + media_data and returns true
+            const conflictingImgSegs = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, md5Hex: 'cc'.repeat(16), fileId: 'conflict.png' }],
+                true,
+                123,
+            );
+            await expect(
+                messages.storeEvent(49, true, 123, 15, GROUP_MESSAGE_EVENT, {
+                    ...originalInput,
+                    time: 1700000101,
+                    message: conflictingImgSegs,
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findEvent(49)).toEqual(expectedEvent);
+            expect(await messages.findMedia(49)).toEqual(expectedMedia);
+
+            // 2. Media-stripped plain-text repeat must not overwrite data while preserving media_data
+            await expect(
+                messages.storeEvent(49, true, 123, 15, GROUP_MESSAGE_EVENT, {
+                    ...originalInput,
+                    time: 1700000102,
+                    message: [{ type: 'text', data: { text: 'stripped to plain text' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findEvent(49)).toEqual(expectedEvent);
+            expect(await messages.findMedia(49)).toEqual(expectedMedia);
+
+            // 3. Media type change (image -> video) must preserve verified image event + media_data
+            const videoSegs = await elementsToOneBotSegments(
+                converter(media),
+                [
+                    {
+                        type: 'video',
+                        fileId: 'clip.mp4',
+                        fileName: 'clip.mp4',
+                        fileSize: 120,
+                        md5Hex: image.md5Hex,
+                        sha1Hex: image.sha1Hex,
+                        duration: 3,
+                        videoFormat: 0,
+                    },
+                ],
+                true,
+                123,
+            );
+            await expect(
+                messages.storeEvent(49, true, 123, 15, GROUP_MESSAGE_EVENT, {
+                    ...originalInput,
+                    time: 1700000103,
+                    message: videoSegs,
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findEvent(49)).toEqual(expectedEvent);
+            expect(await messages.findMedia(49)).toEqual(expectedMedia);
+
+            // Forwarding succeeds because messages.data and messages.media_data remain aligned
+            const { ref, sendGroup } = context(messages, media);
+            await forwardSingleMessage(ref, 49, { groupId: 999 });
+            expect(sendGroup).toHaveBeenCalledWith(999, [
+                expect.objectContaining({
+                    type: 'image',
                     md5Hex: image.md5Hex,
                     sha1Hex: image.sha1Hex,
                     width: image.width,
@@ -327,11 +1172,10 @@ describe('durable historical media', () => {
                 123,
             );
             await expect(
-                async () =>
-                    await messages.storeEvent(42, true, 123, 1, 'GroupMessage', {
-                        message: different,
-                    }),
-            ).rejects.toThrow('unverified media association');
+                messages.storeEvent(42, true, 123, 1, 'GroupMessage', {
+                    message: different,
+                }),
+            ).resolves.toBe(true);
             expect(await messages.findMedia(42)).toEqual([
                 { type: 'image', fileId: 'photo.jpg', md5Hex: image.md5Hex, width: 32 },
             ]);

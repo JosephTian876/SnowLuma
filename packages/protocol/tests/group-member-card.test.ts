@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { PushMsg } from '@snowluma/proto-defs/message';
 import type { OidbBase, OidbSvcTrpcTcp0xFE7_3Response } from '@snowluma/proto-defs/oidb';
 import { protobuf_encode } from '@snowluma/proton';
+import { decodeGroupMemberCard } from '../src/group-member-card';
 import { IdentityService } from '../src/identity-service';
 import type { GroupMemberInfo } from '../src/qq-info';
 import { MSG_PUSH_CMD, parseMsgPushOrThrow } from '../src/msg-push';
@@ -134,9 +135,69 @@ describe('group member card wire formats', () => {
         });
     });
 
-    it('rejects unreadable roster data and still delivers a message with damaged metadata', async () => {
+    it('isolates unreadable roster member cards without aborting the group page and still delivers messages', async () => {
         const damaged = hex('0a051202ff00');
-        await expect(fetchMember(damaged)).rejects.toThrow('group card');
+        const controlChars = Buffer.from('bad\x07card\x01');
+        expect(() => decodeGroupMemberCard(damaged)).toThrow('group card');
+        expect(() => decodeGroupMemberCard(controlChars)).toThrow('binary control characters');
+
+        // A single malformed/binary card in a group page must isolate to card='' instead of aborting sibling members.
+        const responseData = Buffer.from(
+            protobuf_encode<OidbBase<OidbSvcTrpcTcp0xFE7_3Response>>({
+                body: {
+                    groupUin: groupId,
+                    members: [
+                        {
+                            uin: { uin: 101 },
+                            memberName: 'healthy-before',
+                            memberCard: { memberCard: Buffer.from('ValidCardA') },
+                        },
+                        {
+                            uin: { uin: 102 },
+                            memberName: 'broken-utf8',
+                            memberCard: { memberCard: damaged },
+                        },
+                        {
+                            uin: { uin: 103 },
+                            memberName: 'binary-ctrl',
+                            memberCard: { memberCard: controlChars },
+                        },
+                        {
+                            uin: { uin: 104 },
+                            memberName: 'healthy-after',
+                            memberCard: { memberCard: Buffer.from('ValidCardB') },
+                        },
+                        {
+                            uin: { uin: 105 },
+                            memberName: 'healthy-unicode',
+                            memberCard: { memberCard: Buffer.from('星光测试🌙👨‍👩‍👧') },
+                        },
+                    ],
+                },
+            }),
+        );
+        const page = await FetchGroupMemberListPage.invoke(
+            {
+                sendRawPacket: async () => ({
+                    success: true,
+                    gotResponse: true,
+                    errorCode: 0,
+                    errorMessage: '',
+                    responseData,
+                }),
+            },
+            { groupId, token: '' },
+        );
+        expect(
+            page.members.map((m) => ({ uin: m.uin, nickname: m.nickname, card: m.card })),
+        ).toEqual([
+            { uin: 101, nickname: 'healthy-before', card: 'ValidCardA' },
+            { uin: 102, nickname: 'broken-utf8', card: '' },
+            { uin: 103, nickname: 'binary-ctrl', card: '' },
+            { uin: 104, nickname: 'healthy-after', card: 'ValidCardB' },
+            { uin: 105, nickname: 'healthy-unicode', card: '星光测试🌙👨‍👩‍👧' },
+        ]);
+
         const identity = withCachedMember(await fetchMember(Buffer.from('existing card')));
         expect(push(identity, damaged)).toMatchObject({
             senderNick: 'nickname',

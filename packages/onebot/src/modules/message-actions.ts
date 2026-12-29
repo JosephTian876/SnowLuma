@@ -663,6 +663,8 @@ async function backfillGroupReply(
 
     const existing = await ref.messageStore.findEvent(targetId);
 
+    // Allow minimal unit-test stubs (`{ message_id: 1 }`) that omit OneBot event fields,
+    // while requiring any real stored event to match the target group and sequence.
     if (
         existing &&
         ((toHistoryInt(existing.group_id) === session &&

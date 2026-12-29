@@ -24,23 +24,28 @@ import {
     probeOpaqueMessageIdInt32,
 } from './message-id';
 import { createMessageStoreIndexes, prepareMessageStoreSchema } from './message-store-migration';
+import {
+    buildEventLookupKey,
+    buildMetaLookupKey,
+    encodePrivateDirection,
+    eventPrivateDirection,
+    eventPrivateDirectionName,
+    isGroupSlotCollision,
+    isLegacySelfKeyedOutgoingEquivalence,
+    isPrivateMetaHashCollision,
+    isValidMessageId,
+    storedEventClientSequence,
+    toMessageInt,
+    type MessageFullIdentityRow,
+    type MessageIdLookupKey,
+    type MessageIdLookupMode,
+    type PrivateIdentityCandidateRow,
+} from './message-store-identity';
+
+export type { MessageIdLookupKey } from './message-store-identity';
 
 const log = createLogger('OneBot.MessageStore');
 const MAX_MESSAGE_ID_PROBE_ATTEMPTS = 64;
-
-export interface MessageIdLookupKey {
-    isGroup: boolean;
-    sessionId: number;
-    sequence: number;
-    eventName: string;
-    sequenceAuthoritative?: boolean;
-    clientSequence?: number;
-    privateDirection?: MessageMeta['privateDirection'];
-    random?: number;
-    timestamp?: number;
-    /** Optional pre-hashed/opaque id (e.g. OIDB-only sends without an authoritative sequence). */
-    baseMessageId?: number;
-}
 
 export interface ReadSessionTargets {
     groupIds: number[];
@@ -164,11 +169,40 @@ export class MessageStore {
          ON CONFLICT(message_hash) DO UPDATE SET
            is_group = excluded.is_group,
            session_id = excluded.session_id,
-           sequence = excluded.sequence,
-           sequence_authoritative = excluded.sequence_authoritative,
-           event_name = excluded.event_name,
-           client_sequence = excluded.client_sequence,
-           private_direction = excluded.private_direction,
+           sequence = CASE
+             WHEN messages.event_name = 'private_message_nt' AND messages.sequence > 0
+                  AND (excluded.event_name != 'private_message_nt' OR excluded.sequence <= 0 OR excluded.sequence_authoritative = 0)
+               THEN messages.sequence
+             WHEN messages.sequence_authoritative = 1 AND messages.sequence > 0
+                  AND (messages.is_group = 1 OR messages.client_sequence > 0)
+                  AND (excluded.sequence <= 0 OR excluded.sequence_authoritative = 0)
+               THEN messages.sequence
+             ELSE excluded.sequence
+           END,
+           sequence_authoritative = CASE
+             WHEN messages.event_name = 'private_message_nt' AND messages.sequence > 0
+                  AND (excluded.event_name != 'private_message_nt' OR excluded.sequence <= 0 OR excluded.sequence_authoritative = 0)
+               THEN messages.sequence_authoritative
+             WHEN messages.sequence_authoritative = 1 AND messages.sequence > 0
+                  AND (messages.is_group = 1 OR messages.client_sequence > 0)
+                  AND (excluded.sequence <= 0 OR excluded.sequence_authoritative = 0)
+               THEN 1
+             ELSE excluded.sequence_authoritative
+           END,
+           event_name = CASE
+             WHEN messages.event_name = 'private_message_nt' AND messages.sequence > 0
+                  AND excluded.event_name != 'private_message_nt'
+               THEN messages.event_name
+             ELSE excluded.event_name
+           END,
+           client_sequence = CASE
+             WHEN excluded.client_sequence > 0 THEN excluded.client_sequence
+             ELSE messages.client_sequence
+           END,
+           private_direction = CASE
+             WHEN excluded.private_direction >= 0 THEN excluded.private_direction
+             ELSE messages.private_direction
+           END,
            random = CASE
              WHEN excluded.random != 0 THEN excluded.random
              ELSE messages.random
@@ -440,16 +474,15 @@ export class MessageStore {
         }
 
         const json = JSON.stringify(event);
-        const timestamp = toInt(event.time);
+        const timestamp = toMessageInt(event.time);
         const privateDirection = eventPrivateDirection(isGroup, event);
-        const privateDirectionName = eventPrivateDirectionName(isGroup, event);
-        const eventClientSequence = toInt(event.message_seq);
-        const storedClientSequence =
-            !isGroup &&
-            eventClientSequence > 0 &&
-            (sequence === 0 || eventName === PRIVATE_NT_MESSAGE_EVENT)
-                ? eventClientSequence
-                : 0;
+        const eventClientSequence = toMessageInt(event.message_seq);
+        const storedClientSequence = storedEventClientSequence(
+            isGroup,
+            sequence,
+            eventName,
+            eventClientSequence,
+        );
         const storedRandom = options.random ?? 0;
         const previous = (await this.stmtFindIdentity.get(messageId)) as
             MessageFullIdentityRow | undefined;
@@ -459,38 +492,17 @@ export class MessageStore {
         if (writeMode === 'replace') {
             isHashCollision = previous !== undefined;
         } else if (writeMode === 'check' && previous !== undefined) {
-            const preservesExistingNonNtPositiveSeq =
-                !isGroup &&
-                eventName !== PRIVATE_NT_MESSAGE_EVENT &&
-                previous.event_name === eventName &&
-                previous.sequence > 0 &&
-                previous.sequence === sequence;
-            const normalizeNonNtPrivate =
-                !isGroup &&
-                eventName !== PRIVATE_NT_MESSAGE_EVENT &&
-                !preservesExistingNonNtPositiveSeq;
-            const lookupKey: MessageIdLookupKey = {
+            const lookupKey = buildEventLookupKey({
+                messageId,
                 isGroup,
                 sessionId,
-                sequence: normalizeNonNtPrivate ? 0 : sequence,
+                sequence,
                 eventName,
-                sequenceAuthoritative: options.sequenceAuthoritative !== false,
-                clientSequence: isGroup
-                    ? 0
-                    : normalizeNonNtPrivate
-                      ? eventClientSequence > 0
-                          ? eventClientSequence
-                          : sequence
-                      : preservesExistingNonNtPositiveSeq &&
-                          previous.client_sequence > 0 &&
-                          eventClientSequence === previous.client_sequence
-                        ? eventClientSequence
-                        : storedClientSequence,
-                privateDirection: privateDirectionName,
-                ...(options.random !== undefined ? { random: options.random } : {}),
-                timestamp,
-                baseMessageId: messageId,
-            };
+                event,
+                sequenceAuthoritative: options.sequenceAuthoritative,
+                random: options.random,
+                existing: previous,
+            });
             isHashCollision = await this.isKeySlotCollisionLocked(
                 messageId,
                 previous,
@@ -611,37 +623,29 @@ export class MessageStore {
             return { stored: false, messageId: baseMessageId };
         }
 
-        const timestamp = toInt(event.time);
+        const timestamp = toMessageInt(event.time);
         const privateDirection = eventPrivateDirection(isGroup, event);
-        const privateDirectionName = eventPrivateDirectionName(isGroup, event);
-        const eventClientSequence = toInt(event.message_seq);
-        const lookupKey: MessageIdLookupKey = {
-            isGroup,
-            sessionId,
-            sequence: !isGroup && eventName !== PRIVATE_NT_MESSAGE_EVENT ? 0 : sequence,
-            eventName,
-            sequenceAuthoritative: options.sequenceAuthoritative !== false,
-            clientSequence: isGroup
-                ? 0
-                : eventClientSequence > 0
-                  ? eventClientSequence
-                  : eventName !== PRIVATE_NT_MESSAGE_EVENT
-                    ? sequence
-                    : 0,
-            privateDirection: privateDirectionName,
-            ...(options.random !== undefined ? { random: options.random } : {}),
-            timestamp,
-            baseMessageId,
-        };
+        const eventClientSequence = toMessageInt(event.message_seq);
         const occupant = (await this.stmtFindIdentity.get(baseMessageId)) as
             MessageFullIdentityRow | undefined;
+        const slotLookupKey = buildEventLookupKey({
+            messageId: baseMessageId,
+            isGroup,
+            sessionId,
+            sequence,
+            eventName,
+            event,
+            sequenceAuthoritative: options.sequenceAuthoritative,
+            random: options.random,
+            existing: occupant,
+        });
 
         if (
             occupant !== undefined &&
             !(await this.isKeySlotCollisionLocked(
                 baseMessageId,
                 occupant,
-                lookupKey,
+                slotLookupKey,
                 privateDirection,
             ))
         ) {
@@ -658,6 +662,17 @@ export class MessageStore {
             return { stored, messageId: baseMessageId };
         }
 
+        const lookupKey = buildEventLookupKey({
+            messageId: baseMessageId,
+            isGroup,
+            sessionId,
+            sequence,
+            eventName,
+            event,
+            sequenceAuthoritative: options.sequenceAuthoritative,
+            random: options.random,
+        });
+
         if (privateDirection >= 0 && (lookupKey.clientSequence ?? 0) > 0) {
             const clientSeq = lookupKey.clientSequence as number;
 
@@ -669,7 +684,7 @@ export class MessageStore {
                     timestamp,
                 )
             ) {
-                const existingId = await this.findExistingMessageIdLocked(lookupKey, true);
+                const existingId = await this.findExistingMessageIdLocked(lookupKey, 'event_write');
 
                 if (existingId !== null) {
                     await this.stmtDeleteMessage.run(existingId);
@@ -686,10 +701,14 @@ export class MessageStore {
             }
         }
 
-        const resolved = await this.resolveMessageIdLocked(lookupKey, true);
+        const resolved = await this.resolveMessageIdLocked(lookupKey, 'event_write');
         const targetId = resolved.messageId;
 
-        if (resolved.attempt > 0 && resolved.collidedWith && !resolved.exhausted) {
+        if (
+            (resolved.attempt > 0 || targetId !== baseMessageId) &&
+            resolved.collidedWith &&
+            !resolved.exhausted
+        ) {
             log.warn(
                 'message_hash collision resolved on storeEvent: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
                 resolved.baseId,
@@ -834,18 +853,7 @@ export class MessageStore {
         }
 
         const privateDirection = encodePrivateDirection(meta.privateDirection);
-        const lookupKey: MessageIdLookupKey = {
-            isGroup: meta.isGroup,
-            sessionId: meta.targetId,
-            sequence: meta.sequence,
-            eventName: meta.eventName,
-            sequenceAuthoritative: meta.sequenceAuthoritative !== false,
-            clientSequence: meta.clientSequence,
-            privateDirection: meta.privateDirection,
-            random: meta.random,
-            timestamp: meta.timestamp,
-            baseMessageId,
-        };
+        const lookupKey = buildMetaLookupKey(baseMessageId, meta);
 
         if (
             !meta.isGroup &&
@@ -858,7 +866,7 @@ export class MessageStore {
                 meta.timestamp,
             ))
         ) {
-            const existingId = await this.findExistingMessageIdLocked(lookupKey, true);
+            const existingId = await this.findExistingMessageIdLocked(lookupKey, 'meta_write');
 
             if (existingId !== null) {
                 await this.stmtDeleteMessage.run(existingId);
@@ -889,7 +897,7 @@ export class MessageStore {
             return existingId ?? baseMessageId;
         }
 
-        const resolved = await this.resolveMessageIdLocked(lookupKey, true);
+        const resolved = await this.resolveMessageIdLocked(lookupKey, 'meta_write');
 
         if (resolved.exhausted && resolved.collidedWith) {
             log.warn(
@@ -919,7 +927,10 @@ export class MessageStore {
             return resolved.messageId;
         }
 
-        if (resolved.attempt > 0 && resolved.collidedWith) {
+        if (
+            (resolved.attempt > 0 || resolved.messageId !== baseMessageId) &&
+            resolved.collidedWith
+        ) {
             log.warn(
                 'message_hash collision resolved on storeMeta: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
                 resolved.baseId,
@@ -953,8 +964,10 @@ export class MessageStore {
 
     private async findExistingMessageIdLocked(
         key: MessageIdLookupKey,
-        forWrite = false,
+        mode: MessageIdLookupMode = 'read',
     ): Promise<number | null> {
+        const isWrite = mode !== 'read';
+
         if (!Number.isInteger(key.sessionId) || key.sessionId <= 0) {
             return null;
         }
@@ -994,7 +1007,7 @@ export class MessageStore {
                         continue;
                     }
 
-                    if (forWrite) {
+                    if (isWrite) {
                         const fullRow = (await this.stmtFindIdentity.get(row.message_hash)) as
                             MessageFullIdentityRow | undefined;
 
@@ -1018,7 +1031,8 @@ export class MessageStore {
             // A live storeEvent-first row can temporarily hold clientSeq in `sequence`
             // with `client_sequence = 0` before storeMeta supplies ntMsgSeq.
             // Never match against rows that already carry an authoritative NT sequence
-            // (`PRIVATE_NT_MESSAGE_EVENT`), lack valid timestamps, or disagree on direction.
+            // (`PRIVATE_NT_MESSAGE_EVENT`), lack valid timestamps, or lack matching
+            // known friend directions.
             if (Number.isInteger(key.clientSequence) && (key.clientSequence as number) > 0) {
                 const rows = (await this.stmtFindPrivateBySequence.all(
                     key.sessionId,
@@ -1034,7 +1048,11 @@ export class MessageStore {
                         continue;
                     }
 
-                    if (incomingDirection >= 0 && row.private_direction !== incomingDirection) {
+                    if (
+                        incomingDirection < 0 ||
+                        row.private_direction < 0 ||
+                        row.private_direction !== incomingDirection
+                    ) {
                         continue;
                     }
 
@@ -1047,7 +1065,7 @@ export class MessageStore {
                         continue;
                     }
 
-                    if (forWrite) {
+                    if (isWrite) {
                         const fullRow = (await this.stmtFindIdentity.get(row.message_hash)) as
                             MessageFullIdentityRow | undefined;
 
@@ -1121,11 +1139,12 @@ export class MessageStore {
             candidates.push({ row, fromSeqFallback: true });
         }
 
-        // Write-path non-NT event lookups (e.g. `storeEventResolved` fallback/recall
-        // cleanup) can match a probed `PRIVATE_NT_MESSAGE_EVENT` metadata row by
-        // `client_sequence`, mirroring `isPrivateMetaHashCollision`'s fast path.
+        // Write-path non-NT lookups (`event_write` fallback/recall cleanup and `meta_write`
+        // monotonic enrichment for non-NT send receipts) can match an existing
+        // `PRIVATE_NT_MESSAGE_EVENT` row by `client_sequence`, keeping the authoritative NT
+        // slot intact while `stmtStoreMeta` monotonically preserves NT sequence/eventName.
         const allowNtClientSeqMatch =
-            forWrite &&
+            isWrite &&
             incomingDirection >= 0 &&
             key.sequence === 0 &&
             Number.isInteger(key.clientSequence) &&
@@ -1142,7 +1161,7 @@ export class MessageStore {
                 continue;
             }
 
-            if (forWrite) {
+            if (isWrite) {
                 if (row.private_direction !== incomingDirection) {
                     continue;
                 }
@@ -1163,7 +1182,7 @@ export class MessageStore {
                 continue;
             }
 
-            if (forWrite) {
+            if (isWrite) {
                 const fullRow = (await this.stmtFindIdentity.get(row.message_hash)) as
                     MessageFullIdentityRow | undefined;
 
@@ -1193,34 +1212,7 @@ export class MessageStore {
         incomingDirection: number,
     ): Promise<boolean> {
         if (key.isGroup) {
-            if (existing.is_group !== 1 || existing.session_id !== key.sessionId) {
-                return true;
-            }
-
-            if (key.sequence > 0) {
-                return existing.sequence !== key.sequence;
-            }
-
-            // Opaque sequence=0 group entries (e.g. OIDB-only file sends) never
-            // share a slot with a sequenced message or a differently seeded entry.
-            if (existing.sequence > 0) {
-                return true;
-            }
-
-            if (key.random !== undefined && existing.random !== key.random) {
-                return true;
-            }
-
-            if (
-                key.timestamp !== undefined &&
-                key.timestamp > 0 &&
-                existing.timestamp > 0 &&
-                existing.timestamp !== key.timestamp
-            ) {
-                return true;
-            }
-
-            return false;
+            return isGroupSlotCollision(existing, key);
         }
 
         const syntheticMeta: MessageMeta = {
@@ -1297,7 +1289,7 @@ export class MessageStore {
 
     private async resolveMessageIdLocked(
         key: MessageIdLookupKey,
-        forWrite = false,
+        mode: MessageIdLookupMode = 'read',
     ): Promise<ResolveMessageIdResult> {
         const keySeq = key.isGroup
             ? key.sequence
@@ -1306,6 +1298,7 @@ export class MessageStore {
               : key.clientSequence && key.clientSequence > 0
                 ? key.clientSequence
                 : key.sequence;
+        const hasAuthoritativeKeySeq = Number.isInteger(keySeq) && keySeq > 0;
         const canonicalBase = hashMessageIdInt32(keySeq, key.sessionId, key.eventName);
         const baseId =
             key.baseMessageId !== undefined && isValidMessageId(key.baseMessageId)
@@ -1316,30 +1309,27 @@ export class MessageStore {
             return { messageId: baseId, baseId, attempt: 0, exhausted: false };
         }
 
-        const existingId = await this.findExistingMessageIdLocked(key, forWrite);
+        const existingId = await this.findExistingMessageIdLocked(key, mode);
 
         if (existingId !== null) {
             return { messageId: existingId, baseId, attempt: 0, exhausted: false };
         }
 
         const incomingDirection = encodePrivateDirection(key.privateDirection);
-        const useKeyProbe = Number.isInteger(keySeq) && keySeq > 0 && baseId === canonicalBase;
         let firstCollidedWith: MessageFullIdentityRow | undefined;
 
-        for (let attempt = 0; attempt <= MAX_MESSAGE_ID_PROBE_ATTEMPTS; attempt++) {
-            const candidate =
-                attempt === 0
-                    ? baseId
-                    : useKeyProbe
-                      ? hashMessageIdInt32Probe(keySeq, key.sessionId, key.eventName, attempt)
-                      : probeOpaqueMessageIdInt32(baseId, attempt);
+        const evaluateCandidate = async (
+            candidate: number,
+            attempt: number,
+            resolvedBase: number,
+        ): Promise<ResolveMessageIdResult | null> => {
             const occupant = (await this.stmtFindIdentity.get(candidate)) as
                 MessageFullIdentityRow | undefined;
 
             if (occupant === undefined) {
                 return {
                     messageId: candidate,
-                    baseId,
+                    baseId: resolvedBase,
                     attempt,
                     collidedWith: firstCollidedWith,
                     exhausted: false,
@@ -1356,7 +1346,7 @@ export class MessageStore {
             if (!collided) {
                 return {
                     messageId: candidate,
-                    baseId,
+                    baseId: resolvedBase,
                     attempt,
                     collidedWith: firstCollidedWith,
                     exhausted: false,
@@ -1364,11 +1354,46 @@ export class MessageStore {
             }
 
             firstCollidedWith ??= occupant;
+            return null;
+        };
+
+        // Check an explicit non-canonical `baseId` first (e.g., a pre-resolved probe slot or
+        // explicit synthetic id). If it is occupied by an unrelated message and the key has a
+        // positive sequence, fall back onto the canonical deterministic SHA-1 probe chain rather
+        // than drifting onto opaque Weyl offsets rooted at the temporary pre-resolved id.
+        if (hasAuthoritativeKeySeq && baseId !== canonicalBase) {
+            const explicitMatch = await evaluateCandidate(baseId, 0, baseId);
+
+            if (explicitMatch !== null) {
+                return explicitMatch;
+            }
+        }
+
+        const probeBase = hasAuthoritativeKeySeq ? canonicalBase : baseId;
+
+        for (let attempt = 0; attempt <= MAX_MESSAGE_ID_PROBE_ATTEMPTS; attempt++) {
+            const candidate = hasAuthoritativeKeySeq
+                ? attempt === 0
+                    ? canonicalBase
+                    : hashMessageIdInt32Probe(keySeq, key.sessionId, key.eventName, attempt)
+                : attempt === 0
+                  ? baseId
+                  : probeOpaqueMessageIdInt32(baseId, attempt);
+
+            if (hasAuthoritativeKeySeq && baseId !== canonicalBase && candidate === baseId) {
+                continue;
+            }
+
+            const match = await evaluateCandidate(candidate, attempt, probeBase);
+
+            if (match !== null) {
+                return match;
+            }
         }
 
         return {
-            messageId: baseId,
-            baseId,
+            messageId: probeBase,
+            baseId: probeBase,
             attempt: MAX_MESSAGE_ID_PROBE_ATTEMPTS,
             collidedWith: firstCollidedWith,
             exhausted: true,
@@ -1387,18 +1412,7 @@ export class MessageStore {
             const privateDirection = encodePrivateDirection(meta.privateDirection);
             const existing = (await this.stmtFindIdentity.get(messageId)) as
                 MessageFullIdentityRow | undefined;
-            const lookupKey: MessageIdLookupKey = {
-                isGroup: meta.isGroup,
-                sessionId: meta.targetId,
-                sequence: meta.sequence,
-                eventName: meta.eventName,
-                sequenceAuthoritative: meta.sequenceAuthoritative !== false,
-                clientSequence: meta.clientSequence,
-                privateDirection: meta.privateDirection,
-                random: meta.random,
-                timestamp: meta.timestamp,
-                baseMessageId: messageId,
-            };
+            const lookupKey = buildMetaLookupKey(messageId, meta);
             const isHashCollision =
                 existing !== undefined &&
                 (await this.isKeySlotCollisionLocked(
@@ -1574,18 +1588,11 @@ export class MessageStore {
                         metaCopy.timestamp,
                     ))
                 ) {
-                    const lookupKey: MessageIdLookupKey = {
-                        isGroup: metaCopy.isGroup,
-                        sessionId: metaCopy.targetId,
-                        sequence: metaCopy.sequence,
-                        eventName: metaCopy.eventName,
-                        clientSequence: metaCopy.clientSequence,
-                        privateDirection: metaCopy.privateDirection,
-                        random: metaCopy.random,
-                        timestamp: metaCopy.timestamp,
-                        baseMessageId: messageId,
-                    };
-                    const existingId = await this.findExistingMessageIdLocked(lookupKey, true);
+                    const lookupKey = buildMetaLookupKey(messageId, metaCopy);
+                    const existingId = await this.findExistingMessageIdLocked(
+                        lookupKey,
+                        'meta_write',
+                    );
 
                     if (existingId !== null) {
                         await this.stmtDeleteMessage.run(existingId);
@@ -2126,320 +2133,12 @@ export class MessageStore {
     }
 }
 
-interface MessageIdentityRow {
-    is_group: number;
-    session_id: number;
-    sequence: number;
-    event_name: string;
-    client_sequence: number;
-    private_direction: number;
-    media_data: string | null;
-}
-
-interface MessageFullIdentityRow extends MessageIdentityRow {
-    sequence_authoritative: number;
-    random: number;
-    timestamp: number;
-    has_data: number;
-}
-
-interface PrivateIdentityCandidateRow extends SqliteRow {
-    message_hash: number;
-    sequence: number;
-    sequence_authoritative: number;
-    event_name: string;
-    client_sequence: number;
-    private_direction: number;
-    timestamp: number;
-}
-
 interface ResolveMessageIdResult {
     messageId: number;
     baseId: number;
     attempt: number;
     collidedWith?: MessageFullIdentityRow;
     exhausted: boolean;
-}
-
-function isPrivateMetaHashCollision(
-    existing: MessageFullIdentityRow,
-    meta: MessageMeta,
-    incomingDirection: number,
-): boolean {
-    if (existing.is_group !== 0 || existing.session_id !== meta.targetId) {
-        return true;
-    }
-
-    const timestampsDrift =
-        existing.timestamp > 0 &&
-        meta.timestamp > 0 &&
-        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS;
-    const existingIsNt = existing.event_name === PRIVATE_NT_MESSAGE_EVENT;
-    const incomingIsNt = meta.eventName === PRIVATE_NT_MESSAGE_EVENT;
-
-    if (
-        existing.private_direction >= 0 &&
-        incomingDirection >= 0 &&
-        existing.private_direction !== incomingDirection
-    ) {
-        return true;
-    }
-
-    // Isolate directionless rows (e.g. temp_message with private_direction=-1) from
-    // directed friend rows. Allow crossing only for:
-    //  1) same conversation-wide NT sequence in PRIVATE_NT_MESSAGE_EVENT, or
-    //  2) one-way direction enrichment (-1 -> 0/1) onto an authoritative meta-only
-    //     row (`has_data === 0`) with matching positive sequence and event namespace
-    //     within the quote drift window.
-    if (existing.private_direction < 0 !== incomingDirection < 0) {
-        const sameNtSeq =
-            existingIsNt &&
-            incomingIsNt &&
-            existing.sequence > 0 &&
-            existing.sequence === meta.sequence;
-        const legacyMetaDirectionEnrichment =
-            existing.private_direction < 0 &&
-            incomingDirection >= 0 &&
-            existing.has_data === 0 &&
-            existing.sequence_authoritative === 1 &&
-            meta.sequenceAuthoritative !== false &&
-            existing.sequence > 0 &&
-            existing.sequence === meta.sequence &&
-            existing.event_name === meta.eventName &&
-            !timestampsDrift;
-
-        if (!sameNtSeq && !legacyMetaDirectionEnrichment) {
-            return true;
-        }
-    }
-
-    if (existing.sequence > 0 && meta.sequence > 0) {
-        // Conversation-wide NT sequence uniquely identifies a private message in a session.
-        if (existingIsNt && incomingIsNt) {
-            return existing.sequence !== meta.sequence;
-        }
-
-        // An existing `storeEvent`-first non-NT row holds `clientSeq` in `sequence` with
-        // `client_sequence = 0`; allow upgrading it to an NT metadata row only when
-        // direction, clientSequence, and drift all match.
-        if (!existingIsNt && incomingIsNt) {
-            return !(
-                existing.client_sequence === 0 &&
-                (incomingDirection < 0 || existing.private_direction === incomingDirection) &&
-                meta.clientSequence > 0 &&
-                existing.sequence === meta.clientSequence &&
-                !timestampsDrift
-            );
-        }
-
-        // Never cross-match a non-NT positive sequence against an existing NT row.
-        if (existingIsNt) {
-            return true;
-        }
-
-        // Both sides are non-NT with positive `sequence`: require identical namespace,
-        // sequence, drift window, and compatible `clientSequence`.
-        if (
-            existing.event_name !== meta.eventName ||
-            existing.sequence !== meta.sequence ||
-            timestampsDrift
-        ) {
-            return true;
-        }
-
-        if (existing.client_sequence > 0 && meta.clientSequence > 0) {
-            return existing.client_sequence !== meta.clientSequence;
-        }
-
-        if (existing.client_sequence === 0 && meta.clientSequence > 0) {
-            // Existing `storeEvent`-first row carries `clientSeq` in `sequence`; do not
-            // let a `temp_message` whose `ntMsgSeq` happens to equal that value clobber it.
-            return existing.sequence !== meta.clientSequence;
-        }
-
-        if (existing.client_sequence > 0 && meta.clientSequence === 0) {
-            if (
-                existing.has_data === 0 &&
-                existing.sequence_authoritative === 1 &&
-                meta.sequenceAuthoritative !== false
-            ) {
-                return false;
-            }
-
-            return existing.client_sequence !== meta.sequence;
-        }
-
-        return false;
-    }
-
-    if (existing.sequence > 0 && meta.sequence === 0) {
-        if (existingIsNt) {
-            // Live `storeMeta(ntMsgSeq, clientSeq)` followed by `storeEventResolved(clientSeq)`
-            // matches only when `client_sequence` is present, equal, and within drift.
-            return !(
-                existing.client_sequence > 0 &&
-                meta.clientSequence > 0 &&
-                existing.client_sequence === meta.clientSequence &&
-                !timestampsDrift
-            );
-        }
-
-        return !(
-            existing.event_name === meta.eventName &&
-            meta.clientSequence > 0 &&
-            (existing.client_sequence > 0
-                ? existing.client_sequence === meta.clientSequence
-                : existing.sequence === meta.clientSequence) &&
-            !timestampsDrift
-        );
-    }
-
-    if (existing.sequence === 0 && meta.sequence > 0) {
-        if (existing.client_sequence <= 0) {
-            return true;
-        }
-
-        if (meta.clientSequence > 0) {
-            return (
-                (!incomingIsNt && existing.event_name !== meta.eventName) ||
-                existing.client_sequence !== meta.clientSequence ||
-                timestampsDrift
-            );
-        }
-
-        // Only compare `existing.client_sequence` against `meta.sequence` within the
-        // same non-NT namespace; never match a conversation-wide NT sequence against
-        // a non-NT sender-local `client_sequence`.
-        if (
-            incomingIsNt ||
-            existing.event_name !== meta.eventName ||
-            existing.client_sequence !== meta.sequence
-        ) {
-            return true;
-        }
-
-        return timestampsDrift;
-    }
-
-    // Both rows have sequence === 0 (non-NT clientSequence or opaque 0/0 rows).
-    if (existing.client_sequence > 0 !== meta.clientSequence > 0) {
-        return true;
-    }
-
-    if (existing.client_sequence > 0 && meta.clientSequence > 0) {
-        if (existing.client_sequence !== meta.clientSequence) {
-            return true;
-        }
-
-        if (existing.event_name !== meta.eventName) {
-            return true;
-        }
-
-        return timestampsDrift;
-    }
-
-    return false;
-}
-
-function isLegacySelfKeyedOutgoingEquivalence(
-    existing: MessageFullIdentityRow,
-    meta: MessageMeta,
-    incomingDirection: number,
-    existingData: string | null,
-): boolean {
-    if (
-        existing.is_group !== 0 ||
-        meta.isGroup ||
-        existing.private_direction !== 1 ||
-        incomingDirection !== 1 ||
-        existing.event_name !== meta.eventName ||
-        existing.sequence !== meta.sequence ||
-        existing.client_sequence !== meta.clientSequence ||
-        (existing.sequence <= 0 && existing.client_sequence <= 0) ||
-        !existingData
-    ) {
-        return false;
-    }
-
-    if (
-        (existing.event_name !== PRIVATE_NT_MESSAGE_EVENT || existing.sequence === 0) &&
-        existing.timestamp > 0 &&
-        meta.timestamp > 0 &&
-        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
-    ) {
-        return false;
-    }
-
-    try {
-        const parsed = JSON.parse(existingData) as JsonObject;
-
-        if (parsed.post_type !== 'message_sent' || parsed.message_type !== 'private') {
-            return false;
-        }
-
-        const userId = toInt(parsed.user_id);
-        const targetId = toInt(parsed.target_id);
-
-        if (userId <= 0 || targetId <= 0) {
-            return false;
-        }
-
-        return (
-            (existing.session_id === userId && meta.targetId === targetId) ||
-            (existing.session_id === targetId && meta.targetId === userId)
-        );
-    } catch {
-        return false;
-    }
-}
-
-function isValidMessageId(messageId: number): boolean {
-    return Number.isInteger(messageId) && messageId !== 0;
-}
-
-function encodePrivateDirection(direction: MessageMeta['privateDirection']): number {
-    if (direction === 'incoming') {
-        return 0;
-    }
-
-    if (direction === 'outgoing') {
-        return 1;
-    }
-
-    return -1;
-}
-
-function eventPrivateDirection(isGroup: boolean, event: JsonObject): number {
-    if (isGroup || event.message_type !== 'private' || event.sub_type !== 'friend') {
-        return -1;
-    }
-
-    if (event.post_type === 'message') {
-        return 0;
-    }
-
-    if (event.post_type === 'message_sent') {
-        return 1;
-    }
-
-    return -1;
-}
-
-function eventPrivateDirectionName(
-    isGroup: boolean,
-    event: JsonObject,
-): MessageMeta['privateDirection'] {
-    const encoded = eventPrivateDirection(isGroup, event);
-
-    if (encoded === 0) {
-        return 'incoming';
-    }
-
-    if (encoded === 1) {
-        return 'outgoing';
-    }
-
-    return undefined;
 }
 
 interface PrivateReplyRow extends SqliteRow {
@@ -2482,22 +2181,6 @@ function validatePrivateRecallKey(
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
         throw new Error(`invalid private recall ${timestampLabel} ${String(timestamp)}`);
     }
-}
-
-function toInt(value: unknown): number {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-        return Math.trunc(value);
-    }
-
-    if (typeof value === 'string' && value.trim()) {
-        const parsed = Number(value);
-
-        if (Number.isFinite(parsed)) {
-            return Math.trunc(parsed);
-        }
-    }
-
-    return 0;
 }
 
 function normalizePositiveInt(value: number, fallback: number, max: number): number {

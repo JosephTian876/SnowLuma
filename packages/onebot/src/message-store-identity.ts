@@ -156,9 +156,13 @@ export function buildMetaLookupKey(messageId: number, meta: MessageMeta): Messag
  * Build a normalized lookup key for `storeEvent` and `storeEventResolved`.
  *
  * When checking against an existing occupant in the same slot, preserves a
- * matching non-NT positive `sequence` so pre-migration directionless meta-only
- * rows (`private_direction = -1, has_data = 0`) enrich identically across both
- * direct and collision-resolved event writes.
+ * matching non-NT positive `sequence` and passes through any positive
+ * `event.message_seq` (`clientSequence`) verbatim. Pre-migration directionless
+ * meta-only rows (`private_direction = -1, has_data = 0`) with `client_sequence = 0`
+ * enrich identically across both paths; direct `storeEvent` additionally enables
+ * `allowLegacySeqOnlyClientSeq` for legacy events echoing `sequence` in `message_seq`,
+ * whereas `storeEventResolved` keeps it disabled so colliding friend events cannot
+ * clobber `temp_message` meta-only rows that carry a distinct `client_sequence`.
  */
 export function buildEventLookupKey(input: EventLookupKeyInput): MessageIdLookupKey {
     const {
@@ -512,8 +516,8 @@ export function isLegacySelfKeyedOutgoingEquivalence(
 
         // Collision-resolved writes converge strictly one-way from a legacy self-keyed row
         // (`session_id = selfId`) to the canonical peer-keyed target (`meta.targetId = peerId`).
-        // Direct `storeMeta` preserves bidirectional compatibility (`allowReverse = true`) for
-        // callers updating an explicit self-keyed legacy record without wiping its body/media.
+        // Direct `storeMeta` preserves `#659` bidirectional compatibility (`allowReverse = true`)
+        // for explicit legacy self-keyed updates without wiping stored body/media.
         return (
             (existing.session_id === userId && meta.targetId === targetId) ||
             (allowReverse && existing.session_id === targetId && meta.targetId === userId)

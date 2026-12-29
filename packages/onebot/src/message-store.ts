@@ -722,7 +722,7 @@ export class MessageStore {
         ) {
             log.warn(
                 'message_hash collision resolved on storeEvent: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
-                resolved.baseId,
+                baseMessageId,
                 targetId,
                 resolved.attempt,
                 resolved.collidedWith.is_group,
@@ -944,7 +944,7 @@ export class MessageStore {
         ) {
             log.warn(
                 'message_hash collision resolved on storeMeta: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
-                resolved.baseId,
+                baseMessageId,
                 resolved.messageId,
                 resolved.attempt,
                 resolved.collidedWith.is_group,
@@ -1040,20 +1040,72 @@ export class MessageStore {
             }
 
             // A live storeEvent-first row can temporarily hold clientSeq in `sequence`
-            // with `client_sequence = 0` before storeMeta supplies ntMsgSeq.
-            // Never match against rows that already carry an authoritative NT sequence
-            // (`PRIVATE_NT_MESSAGE_EVENT`), lack valid timestamps, or lack matching
-            // known friend directions.
+            // with `client_sequence = 0`, or a non-NT send receipt / fallback push can
+            // store `(sequence = 0, client_sequence = clientSeq)` before NT metadata
+            // arrives. Upgrade either shape in place only when both sides carry valid
+            // positive timestamps within the quote drift window and matching known
+            // friend directions, never matching an existing NT row or temp_message.
             if (Number.isInteger(key.clientSequence) && (key.clientSequence as number) > 0) {
-                const rows = (await this.stmtFindPrivateBySequence.all(
+                const bySeqRows = (await this.stmtFindPrivateBySequence.all(
                     key.sessionId,
                     key.clientSequence,
                 )) as PrivateIdentityCandidateRow[];
 
-                for (const row of rows) {
+                for (const row of bySeqRows) {
                     if (
                         !isValidMessageId(row.message_hash) ||
                         row.client_sequence !== 0 ||
+                        row.event_name === PRIVATE_NT_MESSAGE_EVENT
+                    ) {
+                        continue;
+                    }
+
+                    if (
+                        incomingDirection < 0 ||
+                        row.private_direction < 0 ||
+                        row.private_direction !== incomingDirection
+                    ) {
+                        continue;
+                    }
+
+                    if (
+                        key.timestamp === undefined ||
+                        key.timestamp <= 0 ||
+                        row.timestamp <= 0 ||
+                        Math.abs(row.timestamp - key.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
+                    ) {
+                        continue;
+                    }
+
+                    if (isWrite) {
+                        const fullRow = (await this.stmtFindIdentity.get(row.message_hash)) as
+                            MessageFullIdentityRow | undefined;
+
+                        if (
+                            fullRow !== undefined &&
+                            (await this.isKeySlotCollisionLocked(
+                                row.message_hash,
+                                fullRow,
+                                key,
+                                incomingDirection,
+                            ))
+                        ) {
+                            continue;
+                        }
+                    }
+
+                    return row.message_hash;
+                }
+
+                const byClientSeqRows = (await this.stmtFindPrivateByClientSequence.all(
+                    key.sessionId,
+                    key.clientSequence,
+                )) as PrivateIdentityCandidateRow[];
+
+                for (const row of byClientSeqRows) {
+                    if (
+                        !isValidMessageId(row.message_hash) ||
+                        row.sequence !== 0 ||
                         row.event_name === PRIVATE_NT_MESSAGE_EVENT
                     ) {
                         continue;
@@ -1337,7 +1389,9 @@ export class MessageStore {
         }
 
         const incomingDirection = encodePrivateDirection(key.privateDirection);
+        const probeBase = hasAuthoritativeKeySeq ? canonicalBase : baseId;
         let firstCollidedWith: MessageFullIdentityRow | undefined;
+        let probeBaseOccupant: MessageFullIdentityRow | undefined;
 
         const evaluateCandidate = async (
             candidate: number,
@@ -1375,6 +1429,11 @@ export class MessageStore {
             }
 
             firstCollidedWith ??= occupant;
+
+            if (candidate === probeBase) {
+                probeBaseOccupant = occupant;
+            }
+
             return null;
         };
 
@@ -1389,8 +1448,6 @@ export class MessageStore {
                 return explicitMatch;
             }
         }
-
-        const probeBase = hasAuthoritativeKeySeq ? canonicalBase : baseId;
 
         for (let attempt = 0; attempt <= MAX_MESSAGE_ID_PROBE_ATTEMPTS; attempt++) {
             const candidate = hasAuthoritativeKeySeq
@@ -1416,7 +1473,7 @@ export class MessageStore {
             messageId: probeBase,
             baseId: probeBase,
             attempt: MAX_MESSAGE_ID_PROBE_ATTEMPTS,
-            collidedWith: firstCollidedWith,
+            collidedWith: probeBaseOccupant ?? firstCollidedWith,
             exhausted: true,
         };
     }
@@ -1434,6 +1491,12 @@ export class MessageStore {
             const existing = (await this.stmtFindIdentity.get(messageId)) as
                 MessageFullIdentityRow | undefined;
             const lookupKey = buildMetaLookupKey(messageId, meta);
+            // Direct `storeMeta` preserves legacy `#659` bidirectional self-key equivalence
+            // (explicitly rewriting an outgoing row's targetId to selfId without wiping its
+            // stored body/media), whereas production resolved paths (`storeMetaResolved` /
+            // `storeEventResolved`) strictly enforce one-way `selfId -> peerId` convergence.
+            // Even on a reverse self-key update, check recall tombstones under the canonical
+            // peer session (`existing.session_id`) so recalled messages cannot bypass suppression.
             const isHashCollision =
                 existing !== undefined &&
                 (await this.isKeySlotCollisionLocked(
@@ -1443,13 +1506,22 @@ export class MessageStore {
                     privateDirection,
                     { allowReverseSelfKey: true },
                 ));
+            const reverseSelfKeyMatched =
+                !isHashCollision &&
+                existing !== undefined &&
+                !meta.isGroup &&
+                existing.is_group === 0 &&
+                existing.private_direction === 1 &&
+                privateDirection === 1 &&
+                existing.session_id !== meta.targetId;
+            const recallPeerId = reverseSelfKeyMatched ? existing.session_id : meta.targetId;
 
             if (
                 !meta.isGroup &&
                 privateDirection >= 0 &&
                 meta.clientSequence > 0 &&
                 (await this.isPrivateMessageRecalled(
-                    meta.targetId,
+                    recallPeerId,
                     meta.clientSequence,
                     privateDirection === 1,
                     meta.timestamp,
@@ -1461,7 +1533,7 @@ export class MessageStore {
 
                 log.debug(
                     'suppressed recalled private meta: peer=%d clientSeq=%d self=%s messageId=%d',
-                    meta.targetId,
+                    recallPeerId,
                     meta.clientSequence,
                     String(privateDirection === 1),
                     messageId,
@@ -1598,19 +1670,26 @@ export class MessageStore {
                 }
 
                 const privateDirection = encodePrivateDirection(metaCopy.privateDirection);
+                const effectiveClientSeq =
+                    metaCopy.clientSequence > 0
+                        ? metaCopy.clientSequence
+                        : toMessageInt(snapshot.message_seq);
 
                 if (
                     !metaCopy.isGroup &&
                     privateDirection >= 0 &&
-                    metaCopy.clientSequence > 0 &&
+                    effectiveClientSeq > 0 &&
                     (await this.isPrivateMessageRecalled(
                         metaCopy.targetId,
-                        metaCopy.clientSequence,
+                        effectiveClientSeq,
                         privateDirection === 1,
                         metaCopy.timestamp,
                     ))
                 ) {
-                    const lookupKey = buildMetaLookupKey(messageId, metaCopy);
+                    const lookupKey = buildMetaLookupKey(messageId, {
+                        ...metaCopy,
+                        clientSequence: effectiveClientSeq,
+                    });
                     const existingId = await this.findExistingMessageIdLocked(
                         lookupKey,
                         'meta_write',
@@ -1638,7 +1717,7 @@ export class MessageStore {
                     log.debug(
                         'suppressed recalled private history event: peer=%d clientSeq=%d self=%s messageId=%d',
                         metaCopy.targetId,
-                        metaCopy.clientSequence,
+                        effectiveClientSeq,
                         String(privateDirection === 1),
                         existingId ?? messageId,
                     );

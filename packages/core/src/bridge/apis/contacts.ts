@@ -175,6 +175,7 @@ export class ContactsApi {
     private friendRosterGeneration = 0;
     private rememberedFriendRosterGeneration = 0;
     private activeProfiles = 0;
+    private disposed = false;
     private readonly profileWaiters: (() => void)[] = [];
     private readonly friendProfiles: SingleFlightCache<number, PublicProfileFields> =
         createSingleFlightCache({
@@ -186,6 +187,7 @@ export class ContactsApi {
 
     dispose(): void {
         // Late roster responses must not start new profile loads after shutdown.
+        this.disposed = true;
         this.memberListCache.dispose();
         this.userProfileCache.dispose();
         this.userProfileByUidCache.dispose();
@@ -256,6 +258,10 @@ export class ContactsApi {
     }
 
     private async loadFriendProfile(uin: number): Promise<PublicProfileFields> {
+        if (this.disposed) {
+            throw new Error(`friend profile query aborted after dispose for ${uin}`);
+        }
+
         if (this.activeProfiles >= FRIEND_PROFILE_CONCURRENCY) {
             await new Promise<void>((resolve) => this.profileWaiters.push(resolve));
         } else {
@@ -263,6 +269,10 @@ export class ContactsApi {
         }
 
         try {
+            if (this.disposed) {
+                throw new Error(`friend profile query aborted after dispose for ${uin}`);
+            }
+
             // Reuse a warm/in-flight userProfileCache hit without creating a second
             // expiry timer on a cold miss (friendProfiles owns the 5m friend TTL).
             const cachedOrInFlight = this.userProfileCache.peek(uin);

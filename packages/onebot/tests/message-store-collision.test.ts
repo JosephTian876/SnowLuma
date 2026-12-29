@@ -2077,4 +2077,252 @@ describe('MessageStore collision probing and monotonic identity', () => {
             await messages.close();
         }
     });
+
+    it('upgrades pre-existing non-NT (seq=0, clientSeq>0) rows in place when NT metadata arrives later without hash collision', async () => {
+        const messages = new MessageStore(':memory:');
+        await messages.initialization;
+
+        try {
+            const peerId = 20025;
+            const nonNtId = hashMessageIdInt32(505, peerId, PRIVATE_SENT_MESSAGE_EVENT);
+            const ntBase = hashMessageIdInt32(9001, peerId, PRIVATE_NT_MESSAGE_EVENT);
+            expect(nonNtId).not.toBe(ntBase);
+
+            // Non-NT send receipt lands first without ntMsgSeq.
+            const storedNonNt = await messages.storeMetaResolved(nonNtId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_SENT_MESSAGE_EVENT,
+                clientSequence: 505,
+                privateDirection: 'outgoing',
+                random: 44,
+                timestamp: 1700004010,
+            });
+            expect(storedNonNt).toBe(nonNtId);
+            await messages.storeEventResolved(
+                nonNtId,
+                false,
+                peerId,
+                505,
+                PRIVATE_SENT_MESSAGE_EVENT,
+                {
+                    time: 1700004010,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: peerId,
+                    message_id: nonNtId,
+                    message_seq: 505,
+                    message: [{ type: 'text', data: { text: 'sent before nt echo' } }],
+                },
+                { sequenceAuthoritative: false },
+            );
+
+            // Authoritative NT echo arrives later (zero hash collision) and must upgrade nonNtId
+            // in place rather than inserting a duplicate row at ntBase.
+            const upgradedId = await messages.storeMetaResolved(ntBase, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 9001,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 505,
+                privateDirection: 'outgoing',
+                random: 44,
+                timestamp: 1700004011,
+            });
+            expect(upgradedId).toBe(nonNtId);
+            expect(await messages.findMeta(ntBase)).toBeNull();
+            expect(await messages.findMeta(nonNtId)).toMatchObject({
+                sequence: 9001,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 505,
+                privateDirection: 'outgoing',
+            });
+            expect(await messages.listSessionEvents(false, peerId, 10)).toHaveLength(1);
+            expect(await messages.resolvePrivateReplyMessageId(peerId, 505, 1700004010)).toBe(
+                nonNtId,
+            );
+
+            // Recall removes the single upgraded row cleanly with zero ghost rows left behind.
+            expect(await messages.recordPrivateRecall(peerId, 505, true, 1700004050)).toBe(nonNtId);
+            expect(await messages.findEvent(nonNtId)).toBeNull();
+            expect(await messages.findMeta(nonNtId)).toBeNull();
+
+            // Pre-tombstone recall: if a non-NT row lingered (clock skew) and NT metadata arrives
+            // under a recall tombstone, findExistingMessageIdLocked deletes the non-NT row cleanly.
+            const skewedNonNtId = hashMessageIdInt32(506, peerId, PRIVATE_MESSAGE_EVENT);
+            const skewedNtBase = hashMessageIdInt32(9002, peerId, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(skewedNonNtId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 506,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700004115,
+            });
+            await messages.recordPrivateRecall(peerId, 506, false, 1700004110);
+            expect(await messages.findMeta(skewedNonNtId)).not.toBeNull();
+            const suppressedId = await messages.storeMetaResolved(skewedNtBase, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 9002,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 506,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700004110,
+            });
+            expect(suppressedId).toBe(skewedNonNtId);
+            expect(await messages.findMeta(skewedNonNtId)).toBeNull();
+
+            // Directionless temp_message (dir=-1) and drifted (>30s) non-NT rows must NOT be
+            // upgraded by a subsequent NT friend message.
+            const tempId = hashMessageIdInt32(507, peerId, PRIVATE_MESSAGE_EVENT);
+            const friendNtBase = hashMessageIdInt32(9003, peerId, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(tempId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 507,
+                random: 0,
+                timestamp: 1700004200,
+            });
+            const friendNtId = await messages.storeMetaResolved(friendNtBase, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 9003,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 507,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700004205,
+            });
+            expect(friendNtId).toBe(friendNtBase);
+            expect(await messages.findMeta(tempId)).toMatchObject({
+                sequence: 0,
+                clientSequence: 507,
+                eventName: PRIVATE_MESSAGE_EVENT,
+            });
+        } finally {
+            await messages.close();
+        }
+    });
+
+    it('enforces peer-keyed recall tombstones on reverse self-key storeMeta and clientSeq-from-event storeHistoryEvent', async () => {
+        const messages = new MessageStore(':memory:');
+        await messages.initialization;
+
+        try {
+            // Direct storeMeta with targetId=selfId on a recalled peer-keyed outgoing row must
+            // check the recall tombstone under the canonical peerId and delete the row.
+            const peerId = 20026;
+            const selfId = 10001;
+            const rowId = 777701;
+            await messages.storeMeta(rowId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 7200,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 721,
+                privateDirection: 'outgoing',
+                random: 722,
+                timestamp: 1700009015,
+            });
+            await messages.storeEvent(rowId, false, peerId, 7200, PRIVATE_NT_MESSAGE_EVENT, {
+                time: 1700009015,
+                post_type: 'message_sent',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: selfId,
+                target_id: peerId,
+                message_id: rowId,
+                message_seq: 721,
+                message: [{ type: 'text', data: { text: 'outgoing peer row' } }],
+            });
+            await messages.recordPrivateRecall(peerId, 721, true, 1700009010);
+            expect(await messages.findMeta(rowId)).not.toBeNull();
+
+            await messages.storeMeta(rowId, {
+                isGroup: false,
+                targetId: selfId,
+                sequence: 7200,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 721,
+                privateDirection: 'outgoing',
+                random: 722,
+                timestamp: 1700009010,
+            });
+            expect(await messages.findMeta(rowId)).toBeNull();
+            expect(await messages.findEvent(rowId)).toBeNull();
+
+            // storeHistoryEvent with meta.clientSequence=0 but recalled event.message_seq=42 must
+            // suppress before writing metadata or touching an unrelated colliding slot.
+            await messages.recordPrivateRecall(peerId, 42, false, 1700009105);
+            const occupiedSlot = 777702;
+            await messages.storeMeta(occupiedSlot, {
+                isGroup: true,
+                targetId: 99999,
+                sequence: 1,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 1,
+                timestamp: 1700009100,
+            });
+            await expect(
+                messages.storeHistoryEvent(
+                    occupiedSlot,
+                    false,
+                    peerId,
+                    0,
+                    PRIVATE_MESSAGE_EVENT,
+                    {
+                        time: 1700009100,
+                        post_type: 'message',
+                        message_type: 'private',
+                        sub_type: 'friend',
+                        user_id: peerId,
+                        message_id: occupiedSlot,
+                        message_seq: 42,
+                        message: [{ type: 'text', data: { text: 'recalled via event seq' } }],
+                    },
+                    {
+                        sequenceAuthoritative: false,
+                        meta: {
+                            isGroup: false,
+                            targetId: peerId,
+                            sequence: 0,
+                            sequenceAuthoritative: false,
+                            eventName: PRIVATE_MESSAGE_EVENT,
+                            clientSequence: 0,
+                            privateDirection: 'incoming',
+                            random: 0,
+                            timestamp: 1700009100,
+                        },
+                    },
+                ),
+            ).resolves.toBe(false);
+            expect(await messages.findMeta(occupiedSlot)).toMatchObject({
+                isGroup: true,
+                targetId: 99999,
+                sequence: 1,
+            });
+        } finally {
+            await messages.close();
+        }
+    });
 });

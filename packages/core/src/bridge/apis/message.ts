@@ -37,6 +37,14 @@ import { resolveSelfUid } from './shared';
 // MessageApi — `buildApiHub(ctx)` passes the Bridge itself.
 import type { Bridge, SendMessageReceipt } from '../bridge';
 import { HistoryRequestGate } from './history-request-gate';
+import {
+    canConfirmSendRejectionBySelfEcho,
+    groupEchoKey,
+    normalizeSendRandom,
+    privateEchoKey,
+    SendEchoTracker,
+    sendRejectionDetail,
+} from './send-echo-confirm';
 
 const SEND_MSG_CMD = 'MessageSvc.PbSendMsg';
 const READ_REPORT_CMD = 'trpc.msg.msg_svc.MsgService.SsoReadedReport';
@@ -429,8 +437,27 @@ async function fetchForwardWindow<T extends { msgSeq: number }>(
     return { messages: [...prefix.messages, ...messages], complete: true };
 }
 
+export interface MessageApiOptions {
+    /**
+     * Maximum time (ms) to wait for a matching self-echo after QQ returns
+     * `result=241` with no rejection message. Normal sends never wait.
+     */
+    echoConfirmTimeoutMs?: number;
+}
+
 export class MessageApi {
-    constructor(private readonly ctx: BridgeContext) {}
+    private readonly echoTracker: SendEchoTracker;
+
+    constructor(
+        private readonly ctx: BridgeContext,
+        options: MessageApiOptions = {},
+    ) {
+        this.echoTracker = new SendEchoTracker(options.echoConfirmTimeoutMs);
+    }
+
+    dispose(): void {
+        this.echoTracker.dispose();
+    }
 
     /**
      * Send a message to a QQ group.
@@ -454,6 +481,7 @@ export class MessageApi {
             scene: 'group',
         });
         const random = this.ctx.nextMessageRandom();
+        const expectedRandom = normalizeSendRandom(random);
 
         const request = protobuf_encode<SendMessageRequest>({
             routingHead: {
@@ -475,44 +503,161 @@ export class MessageApi {
             multiSendSeq: 0,
         });
 
-        const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
+        const echo = this.echoTracker.trackGroupEcho(this.ctx.events, {
+            groupId,
+            selfUin: this.ctx.identity.uin,
+            random,
+        });
 
-        if (!result.success || !result.gotResponse || !result.responseData) {
-            throw new Error(`send group message failed: ${result.errorMessage || 'no response'}`);
+        try {
+            const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
+
+            if (!result.success || !result.gotResponse || !result.responseData) {
+                throw new Error(
+                    `send group message failed: ${result.errorMessage || 'no response'}`,
+                );
+            }
+
+            const response = protobuf_decode<SendMessageResponse>(result.responseData);
+
+            if (!response) {
+                throw new Error('failed to decode SendMessageResponse');
+            }
+
+            if (response.result != null && response.result !== 0) {
+                if (canConfirmSendRejectionBySelfEcho(response)) {
+                    const confirmed = await echo.wait();
+
+                    if (confirmed) {
+                        const seq = confirmed.sequence;
+                        const messageId = expectedRandom || seq;
+                        const timestamp =
+                            confirmed.timestamp > 0
+                                ? confirmed.timestamp
+                                : response.timestamp1 || Math.floor(Date.now() / 1000);
+                        log.warn(
+                            'group send result=%d confirmed by self-echo: group=%d sequence=%d random=%d',
+                            response.result,
+                            groupId,
+                            seq,
+                            random,
+                        );
+                        return { messageId, sequence: seq, clientSequence: 0, random, timestamp };
+                    }
+                }
+
+                throw new Error(
+                    `send group message rejected: result=${response.result} err=${sendRejectionDetail(response)}`,
+                );
+            }
+
+            const seq = response.groupSequence ?? 0;
+
+            if (seq <= 0) {
+                log.warn(
+                    'group message delivery unconfirmed: group=%d random=%d result=%s sequence=%s time=%s responseBytes=%d',
+                    groupId,
+                    random,
+                    response.result,
+                    response.groupSequence,
+                    response.timestamp1,
+                    result.responseData.length,
+                );
+                throw new Error(
+                    'group message delivery was not confirmed: QQ returned no message receipt; check the conversation before retrying',
+                );
+            }
+
+            if (expectedRandom > 0) {
+                this.echoTracker.markConfirmed(groupEchoKey(groupId, seq, expectedRandom));
+            }
+
+            const messageId = expectedRandom || seq;
+            const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
+            return { messageId, sequence: seq, clientSequence: 0, random, timestamp };
+        } finally {
+            echo.cleanup();
         }
+    }
 
-        const response = protobuf_decode<SendMessageResponse>(result.responseData);
+    private async sendPrivatePacketWithEchoConfirm(params: {
+        label: string;
+        peerUin: number;
+        clientSeq: number;
+        random: number;
+        request: Uint8Array;
+    }): Promise<SendMessageReceipt> {
+        const { label, peerUin, clientSeq, random, request } = params;
+        const expectedRandom = normalizeSendRandom(random);
+        const echo = this.echoTracker.trackPrivateEcho(this.ctx.events, {
+            peerUin,
+            selfUin: this.ctx.identity.uin,
+            clientSequence: clientSeq,
+            random,
+        });
 
-        if (!response) {
-            throw new Error('failed to decode SendMessageResponse');
+        try {
+            const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
+
+            if (!result.success || !result.gotResponse || !result.responseData) {
+                throw new Error(`${label} failed: ${result.errorMessage || 'no response'}`);
+            }
+
+            const response = protobuf_decode<SendMessageResponse>(result.responseData);
+
+            if (!response) {
+                throw new Error('failed to decode SendMessageResponse');
+            }
+
+            if (response.result != null && response.result !== 0) {
+                if (canConfirmSendRejectionBySelfEcho(response)) {
+                    const confirmed = await echo.wait();
+
+                    if (confirmed) {
+                        const seq = confirmed.sequence;
+                        const messageId = expectedRandom || seq;
+                        const timestamp =
+                            confirmed.timestamp > 0
+                                ? confirmed.timestamp
+                                : response.timestamp1 || Math.floor(Date.now() / 1000);
+                        log.warn(
+                            '%s result=%d confirmed by self-echo: peer=%d sequence=%d clientSeq=%d random=%d',
+                            label,
+                            response.result,
+                            peerUin,
+                            seq,
+                            clientSeq,
+                            random,
+                        );
+                        return {
+                            messageId,
+                            sequence: seq,
+                            clientSequence: clientSeq,
+                            random,
+                            timestamp,
+                        };
+                    }
+                }
+
+                throw new Error(
+                    `${label} rejected: result=${response.result} err=${sendRejectionDetail(response)}`,
+                );
+            }
+
+            const seq = response.privateSequence ?? 0;
+
+            if (seq > 0 && expectedRandom > 0 && clientSeq > 0 && peerUin > 0) {
+                this.echoTracker.markConfirmed(
+                    privateEchoKey(peerUin, seq, clientSeq, expectedRandom),
+                );
+            }
+
+            const messageId = expectedRandom || seq;
+            const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
+            return { messageId, sequence: seq, clientSequence: clientSeq, random, timestamp };
+        } finally {
+            echo.cleanup();
         }
-
-        if (response.result != null && response.result !== 0) {
-            throw new Error(
-                `send group message rejected: result=${response.result} err=${response.errMsg ?? ''}`,
-            );
-        }
-
-        const seq = response.groupSequence ?? 0;
-
-        if (seq <= 0) {
-            log.warn(
-                'group message delivery unconfirmed: group=%d random=%d result=%s sequence=%s time=%s responseBytes=%d',
-                groupId,
-                random,
-                response.result,
-                response.groupSequence,
-                response.timestamp1,
-                result.responseData.length,
-            );
-            throw new Error(
-                'group message delivery was not confirmed: QQ returned no message receipt; check the conversation before retrying',
-            );
-        }
-
-        const messageId = random & 0x7fffffff || seq;
-        const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
-        return { messageId, sequence: seq, clientSequence: 0, random, timestamp };
     }
 
     /**
@@ -580,28 +725,13 @@ export class MessageApi {
             multiSendSeq: 0,
         });
 
-        const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
-
-        if (!result.success || !result.gotResponse || !result.responseData) {
-            throw new Error(`send private message failed: ${result.errorMessage || 'no response'}`);
-        }
-
-        const response = protobuf_decode<SendMessageResponse>(result.responseData);
-
-        if (!response) {
-            throw new Error('failed to decode SendMessageResponse');
-        }
-
-        if (response.result != null && response.result !== 0) {
-            throw new Error(
-                `send private message rejected: result=${response.result} err=${response.errMsg ?? ''}`,
-            );
-        }
-
-        const seq = response.privateSequence ?? 0;
-        const messageId = random & 0x7fffffff || seq;
-        const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
-        return { messageId, sequence: seq, clientSequence: clientSeq, random, timestamp };
+        return this.sendPrivatePacketWithEchoConfirm({
+            label: 'send private message',
+            peerUin: userUin,
+            clientSeq,
+            random,
+            request,
+        });
     }
 
     /**
@@ -651,28 +781,13 @@ export class MessageApi {
             multiSendSeq: 0,
         });
 
-        const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
-
-        if (!result.success || !result.gotResponse || !result.responseData) {
-            throw new Error(`send device message failed: ${result.errorMessage || 'no response'}`);
-        }
-
-        const response = protobuf_decode<SendMessageResponse>(result.responseData);
-
-        if (!response) {
-            throw new Error('failed to decode SendMessageResponse');
-        }
-
-        if (response.result != null && response.result !== 0) {
-            throw new Error(
-                `send device message rejected: result=${response.result} err=${response.errMsg ?? ''}`,
-            );
-        }
-
-        const seq = response.privateSequence ?? 0;
-        const messageId = random & 0x7fffffff || seq;
-        const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
-        return { messageId, sequence: seq, clientSequence: clientSeq, random, timestamp };
+        return this.sendPrivatePacketWithEchoConfirm({
+            label: 'send device message',
+            peerUin: device.uin,
+            clientSeq,
+            random,
+            request,
+        });
     }
 
     /**
@@ -735,7 +850,7 @@ export class MessageApi {
 
         if (response.result != null && response.result !== 0) {
             throw new Error(
-                `send temp message rejected: result=${response.result} err=${response.errMsg ?? ''}`,
+                `send temp message rejected: result=${response.result} err=${sendRejectionDetail(response)}`,
             );
         }
 
@@ -874,36 +989,13 @@ export class MessageApi {
             multiSendSeq: 0,
         });
 
-        // `userUin` is part of the public contract (the OneBot layer
-        // threads it through for symmetry with `sendPrivate`) but the
-        // wire shape only needs the uid. Silence the unused-parameter
-        // lint without changing the signature.
-        void userUin;
-
-        const result = await this.ctx.sendRawPacket(SEND_MSG_CMD, request);
-
-        if (!result.success || !result.gotResponse || !result.responseData) {
-            throw new Error(
-                `send c2c file message failed: ${result.errorMessage || 'no response'}`,
-            );
-        }
-
-        const response = protobuf_decode<SendMessageResponse>(result.responseData);
-
-        if (!response) {
-            throw new Error('failed to decode SendMessageResponse');
-        }
-
-        if (response.result != null && response.result !== 0) {
-            throw new Error(
-                `send c2c file message rejected: result=${response.result} err=${response.errMsg ?? ''}`,
-            );
-        }
-
-        const seq = response.privateSequence ?? 0;
-        const messageId = random & 0x7fffffff || seq;
-        const timestamp = response.timestamp1 ?? Math.floor(Date.now() / 1000);
-        return { messageId, sequence: seq, clientSequence: clientSeq, random, timestamp };
+        return this.sendPrivatePacketWithEchoConfirm({
+            label: 'send c2c file message',
+            peerUin: userUin,
+            clientSeq,
+            random,
+            request,
+        });
     }
 
     /**

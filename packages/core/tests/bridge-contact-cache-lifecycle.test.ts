@@ -220,4 +220,77 @@ describe('Bridge contact cache lifecycle', () => {
 
         await expect(bridge.apis.contacts.fetchUserProfile(30001)).rejects.toThrow('disposed');
     });
+
+    it('aborts queued friend profile waiters without starting new RPCs after dispose()', async () => {
+        const bridge = new Bridge(IdentityService.memory('10001'));
+        const pendingResolvers: Array<(profile: UserProfileInfo) => void> = [];
+        const invokedUins: number[] = [];
+
+        vi.spyOn(FetchUserProfile, 'invoke').mockImplementation((_ctx, params) => {
+            invokedUins.push(params.uin);
+            return new Promise<UserProfileInfo>((resolve) => {
+                pendingResolvers.push(resolve);
+            });
+        });
+        vi.spyOn(FetchFriendListPage, 'invoke')
+            .mockResolvedValueOnce({
+                entries: [40001, 40002, 40003, 40004].map((uin) => ({
+                    friend: {
+                        uin,
+                        uid: `u_${uin}`,
+                        nickname: `Friend-${uin}`,
+                        remark: '',
+                    },
+                    categoryId: 0,
+                })),
+                categories: [],
+            })
+            .mockResolvedValueOnce({
+                entries: [40005].map((uin) => ({
+                    friend: {
+                        uin,
+                        uid: `u_${uin}`,
+                        nickname: `Friend-${uin}`,
+                        remark: '',
+                    },
+                    categoryId: 0,
+                })),
+                categories: [],
+            });
+
+        // Two concurrent roster loads: the first fills all 4 profile slots while the second
+        // queues friend 40005 directly in `profileWaiters`.
+        const firstLoad = bridge.apis.contacts.fetchFriendList({ withProfile: true }).then(
+            () => null,
+            (error: unknown) => error,
+        );
+        await vi.waitFor(() => {
+            expect(invokedUins).toHaveLength(4);
+        });
+        const queuedLoad = bridge.apis.contacts.fetchFriendList({ withProfile: true }).then(
+            () => null,
+            (error: unknown) => error,
+        );
+        // Let the second roster page settle so friend 40005 is deterministically parked in
+        // `profileWaiters` before `dispose()` begins.
+        await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+        });
+
+        // Dispose while the first 4 are still in flight and 40005 is queued in `profileWaiters`.
+        await bridge.dispose();
+
+        // Release the 4 in-flight RPCs; the queued 5th waiter must abort without firing a 5th RPC.
+        for (let i = 0; i < pendingResolvers.length; i++) {
+            pendingResolvers[i]!(makeProfile(invokedUins[i]!, `Friend-${invokedUins[i]}`));
+        }
+
+        const [firstError, queuedError] = await Promise.all([firstLoad, queuedLoad]);
+        expect(firstError).toBeInstanceOf(AggregateError);
+        expect(queuedError).toBeInstanceOf(AggregateError);
+        const queuedCauses = (queuedError as AggregateError).errors as Error[];
+        expect(queuedCauses).toHaveLength(1);
+        expect(queuedCauses[0]?.message).toContain('aborted after dispose for 40005');
+        expect(invokedUins).toEqual([40001, 40002, 40003, 40004]);
+    });
 });

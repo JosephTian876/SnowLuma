@@ -2049,7 +2049,8 @@ describe('MessageStore collision probing and monotonic identity', () => {
             });
             expect(await messages.resolveReplySequence(true, 77700, groupSlot)).toBe(100);
 
-            // Private row with positive timestamp must not have its timestamp cleared by a time=0 event.
+            // Private row with positive timestamp must not have its timestamp cleared by a time=0
+            // event matching the same NT sequence.
             const privSlot = hashMessageIdInt32(9500, 20019, PRIVATE_NT_MESSAGE_EVENT);
             await messages.storeMetaResolved(privSlot, {
                 isGroup: false,
@@ -2062,16 +2063,23 @@ describe('MessageStore collision probing and monotonic identity', () => {
                 random: 77,
                 timestamp: 1700008200,
             });
-            await messages.storeEventResolved(privSlot, false, 20019, 550, PRIVATE_MESSAGE_EVENT, {
-                time: 0,
-                post_type: 'message',
-                message_type: 'private',
-                sub_type: 'friend',
-                user_id: 20019,
-                message_id: privSlot,
-                message_seq: 550,
-                message: [{ type: 'text', data: { text: 'zero time event' } }],
-            });
+            await messages.storeEventResolved(
+                privSlot,
+                false,
+                20019,
+                9500,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 0,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 20019,
+                    message_id: privSlot,
+                    message_seq: 550,
+                    message: [{ type: 'text', data: { text: 'zero time event' } }],
+                },
+            );
             expect((await messages.findMeta(privSlot))?.timestamp).toBe(1700008200);
         } finally {
             await messages.close();
@@ -2320,6 +2328,337 @@ describe('MessageStore collision probing and monotonic identity', () => {
                 isGroup: true,
                 targetId: 99999,
                 sequence: 1,
+            });
+
+            // Forward self-key convergence (`existing.session_id = selfId`, `meta.targetId = peerId`)
+            // on direct `storeMeta` must ALSO check the recall tombstone under canonical `peerId`
+            // and delete the recalled row rather than resurrecting it under `peerId`.
+            const forwardLegacyId = 777703;
+            await messages.storeMeta(forwardLegacyId, {
+                isGroup: false,
+                targetId: selfId,
+                sequence: 7300,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 731,
+                privateDirection: 'outgoing',
+                random: 732,
+                timestamp: 1700009200,
+            });
+            await messages.storeEvent(
+                forwardLegacyId,
+                false,
+                selfId,
+                7300,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700009200,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: selfId,
+                    target_id: peerId,
+                    message_id: forwardLegacyId,
+                    message_seq: 731,
+                    message: [{ type: 'text', data: { text: 'legacy self-keyed row' } }],
+                },
+            );
+            await messages.recordPrivateRecall(peerId, 731, true, 1700009210);
+            expect(await messages.findMeta(forwardLegacyId)).not.toBeNull();
+
+            await messages.storeMeta(forwardLegacyId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 7300,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 731,
+                privateDirection: 'outgoing',
+                random: 732,
+                timestamp: 1700009200,
+            });
+            expect(await messages.findMeta(forwardLegacyId)).toBeNull();
+            expect(await messages.findEvent(forwardLegacyId)).toBeNull();
+        } finally {
+            await messages.close();
+        }
+    });
+
+    it('upgrades non-NT private rows via storeEventResolved/storeEvent, guards zero-time cross-namespace writes, and upgrades non-authoritative friend rows', async () => {
+        const messages = new MessageStore(':memory:');
+        await messages.initialization;
+
+        try {
+            // Form B (non-NT seq=0, clientSeq=610) upgraded in place via storeEventResolved with
+            // PRIVATE_NT_MESSAGE_EVENT updates sequence/sequence_authoritative/event_name monotonically.
+            const peerId = 20027;
+            const formBId = hashMessageIdInt32(610, peerId, PRIVATE_SENT_MESSAGE_EVENT);
+            const formBNtBase = hashMessageIdInt32(9610, peerId, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(formBId, {
+                isGroup: false,
+                targetId: peerId,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_SENT_MESSAGE_EVENT,
+                clientSequence: 610,
+                privateDirection: 'outgoing',
+                random: 1,
+                timestamp: 1700010000,
+            });
+            const formBRes = await messages.storeEventResolved(
+                formBNtBase,
+                false,
+                peerId,
+                9610,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700010002,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: peerId,
+                    message_id: formBNtBase,
+                    message_seq: 610,
+                    message: [
+                        { type: 'text', data: { text: 'nt upgraded via storeEventResolved' } },
+                    ],
+                },
+            );
+            expect(formBRes).toEqual({ stored: true, messageId: formBId });
+            expect(await messages.findMeta(formBId)).toMatchObject({
+                sequence: 9610,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 610,
+            });
+            expect(await messages.listSessionEvents(false, peerId, 10)).toHaveLength(1);
+            expect(
+                await messages.resolveMessageId({
+                    isGroup: false,
+                    sessionId: peerId,
+                    sequence: 9610,
+                    eventName: PRIVATE_NT_MESSAGE_EVENT,
+                }),
+            ).toBe(formBId);
+
+            // Form A (storeEvent-first row seq=611, clientSeq=0) upgraded in place via direct
+            // storeEvent with PRIVATE_NT_MESSAGE_EVENT.
+            const formAId = hashMessageIdInt32(611, peerId, PRIVATE_MESSAGE_EVENT);
+            await messages.storeEvent(formAId, false, peerId, 611, PRIVATE_MESSAGE_EVENT, {
+                time: 1700010100,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: peerId,
+                message_id: formAId,
+                message_seq: 611,
+                message: [{ type: 'text', data: { text: 'storeEvent-first form A' } }],
+            });
+            await expect(
+                messages.storeEvent(formAId, false, peerId, 9611, PRIVATE_NT_MESSAGE_EVENT, {
+                    time: 1700010102,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: peerId,
+                    message_id: formAId,
+                    message_seq: 611,
+                    message: [{ type: 'text', data: { text: 'nt upgraded form A' } }],
+                }),
+            ).resolves.toBe(true);
+            expect(await messages.findMeta(formAId)).toMatchObject({
+                sequence: 9611,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 611,
+            });
+
+            // Zero-timestamp non-NT write must NOT cross-match or overwrite an older NT row.
+            const oldNtPeer = 20028;
+            const oldNtId = hashMessageIdInt32(100, oldNtPeer, PRIVATE_NT_MESSAGE_EVENT);
+            const zeroTsNonNtBase = hashMessageIdInt32(1, oldNtPeer, PRIVATE_SENT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(oldNtId, {
+                isGroup: false,
+                targetId: oldNtPeer,
+                sequence: 100,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 1,
+                privateDirection: 'outgoing',
+                random: 10,
+                timestamp: 1600000000,
+            });
+            await messages.storeEventResolved(
+                oldNtId,
+                false,
+                oldNtPeer,
+                1,
+                PRIVATE_SENT_MESSAGE_EVENT,
+                {
+                    time: 1600000000,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: oldNtPeer,
+                    message_id: oldNtId,
+                    message_seq: 1,
+                    message: [{ type: 'text', data: { text: 'yesterday nt message' } }],
+                },
+            );
+            const zeroTsResolved = await messages.storeMetaResolved(zeroTsNonNtBase, {
+                isGroup: false,
+                targetId: oldNtPeer,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_SENT_MESSAGE_EVENT,
+                clientSequence: 1,
+                privateDirection: 'outgoing',
+                random: 11,
+                timestamp: 0,
+            });
+            expect(zeroTsResolved).toBe(zeroTsNonNtBase);
+            expect(zeroTsResolved).not.toBe(oldNtId);
+            expect((await messages.findEvent(oldNtId))?.message).toEqual([
+                { type: 'text', data: { text: 'yesterday nt message' } },
+            ]);
+
+            // Non-authoritative friend row (seq=clientSeq=620, sequenceAuthoritative=false,
+            // clientSequence=620) upgrades in place when authoritative NT metadata arrives.
+            const nonAuthPeer = 20029;
+            const nonAuthId = hashMessageIdInt32(620, nonAuthPeer, PRIVATE_MESSAGE_EVENT);
+            const nonAuthNtBase = hashMessageIdInt32(9620, nonAuthPeer, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(nonAuthId, {
+                isGroup: false,
+                targetId: nonAuthPeer,
+                sequence: 620,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 620,
+                privateDirection: 'incoming',
+                random: 20,
+                timestamp: 1700010200,
+            });
+            const upgradedNonAuthId = await messages.storeMetaResolved(nonAuthNtBase, {
+                isGroup: false,
+                targetId: nonAuthPeer,
+                sequence: 9620,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 620,
+                privateDirection: 'incoming',
+                random: 20,
+                timestamp: 1700010205,
+            });
+            expect(upgradedNonAuthId).toBe(nonAuthId);
+            expect(await messages.findMeta(nonAuthNtBase)).toBeNull();
+            expect(await messages.findMeta(nonAuthId)).toMatchObject({
+                sequence: 9620,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 620,
+            });
+
+            // storeHistoryEvent normalizes missing meta.clientSequence and meta.timestamp from the
+            // event payload before both recall checks and storeMetaResolvedLocked.
+            const histPeer = 20030;
+            await messages.recordPrivateRecall(histPeer, 630, false, 1700010300);
+            const newerHistId = hashMessageIdInt32(9630, histPeer, PRIVATE_NT_MESSAGE_EVENT);
+            const newerStored = await messages.storeHistoryEvent(
+                newerHistId,
+                false,
+                histPeer,
+                9630,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700020000,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: histPeer,
+                    message_id: newerHistId,
+                    message_seq: 630,
+                    message: [
+                        { type: 'text', data: { text: 'newer reused clientSeq after recall' } },
+                    ],
+                },
+                {
+                    sequenceAuthoritative: true,
+                    meta: {
+                        isGroup: false,
+                        targetId: histPeer,
+                        sequence: 9630,
+                        sequenceAuthoritative: true,
+                        eventName: PRIVATE_NT_MESSAGE_EVENT,
+                        clientSequence: 0,
+                        privateDirection: 'incoming',
+                        random: 30,
+                        timestamp: 0,
+                    },
+                },
+            );
+            expect(newerStored).toBe(true);
+            expect(await messages.findMeta(newerHistId)).toMatchObject({
+                sequence: 9630,
+                clientSequence: 630,
+                timestamp: 1700020000,
+            });
+
+            // storeHistoryEvent with meta.clientSequence=0 & event.message_seq=631 also upgrades
+            // an existing non-NT row in place instead of creating a duplicate NT row.
+            const histNonNtId = hashMessageIdInt32(631, histPeer, PRIVATE_MESSAGE_EVENT);
+            const histNtBase = hashMessageIdInt32(9631, histPeer, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(histNonNtId, {
+                isGroup: false,
+                targetId: histPeer,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 631,
+                privateDirection: 'incoming',
+                random: 31,
+                timestamp: 1700020100,
+            });
+            const upgradedHist = await messages.storeHistoryEvent(
+                histNtBase,
+                false,
+                histPeer,
+                9631,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700020105,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: histPeer,
+                    message_id: histNtBase,
+                    message_seq: 631,
+                    message: [{ type: 'text', data: { text: 'nt history upgrades non-nt row' } }],
+                },
+                {
+                    sequenceAuthoritative: true,
+                    meta: {
+                        isGroup: false,
+                        targetId: histPeer,
+                        sequence: 9631,
+                        sequenceAuthoritative: true,
+                        eventName: PRIVATE_NT_MESSAGE_EVENT,
+                        clientSequence: 0,
+                        privateDirection: 'incoming',
+                        random: 31,
+                        timestamp: 0,
+                    },
+                },
+            );
+            expect(upgradedHist).toBe(true);
+            expect(await messages.findMeta(histNtBase)).toBeNull();
+            expect(await messages.findMeta(histNonNtId)).toMatchObject({
+                sequence: 9631,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 631,
+                timestamp: 1700020105,
             });
         } finally {
             await messages.close();

@@ -318,18 +318,25 @@ export function isPrivateMetaHashCollision(
             return existing.sequence !== meta.sequence;
         }
 
-        // An existing `storeEvent`-first non-NT row holds `clientSeq` in `sequence` with
-        // `client_sequence = 0`; allow upgrading it to an NT metadata row only when both
-        // sides carry valid positive timestamps, matching known directions, equal
+        // Allow upgrading an existing non-NT friend row to an NT metadata row when:
+        //  1) `storeEvent`-first row (`client_sequence === 0`, `sequence === clientSeq`), or
+        //  2) non-authoritative friend row (`sequence_authoritative === 0`, `sequence === client_sequence`).
+        // Both require valid positive timestamps, matching known directions, equal
         // clientSequence, and stay within the quote drift window.
         if (!existingIsNt && incomingIsNt) {
+            const upgradeableShape =
+                (existing.client_sequence === 0 && existing.sequence === meta.clientSequence) ||
+                (existing.sequence_authoritative === 0 &&
+                    existing.client_sequence > 0 &&
+                    existing.sequence === existing.client_sequence &&
+                    existing.client_sequence === meta.clientSequence);
+
             return !(
-                existing.client_sequence === 0 &&
+                upgradeableShape &&
                 existing.private_direction >= 0 &&
                 incomingDirection >= 0 &&
                 existing.private_direction === incomingDirection &&
                 meta.clientSequence > 0 &&
-                existing.sequence === meta.clientSequence &&
                 existing.timestamp > 0 &&
                 meta.timestamp > 0 &&
                 !timestampsDrift
@@ -392,12 +399,16 @@ export function isPrivateMetaHashCollision(
         if (existingIsNt) {
             // Live `storeMeta(ntMsgSeq, clientSeq)` followed by `storeEventResolved(clientSeq)`
             // or a non-NT receipt matches only when `client_sequence` is present, equal, and
-            // within drift.
+            // timestamps symmetrically guard against matching stale NT rows with `time = 0`.
+            const timestampsCompatible =
+                existing.timestamp > 0 || meta.timestamp > 0
+                    ? existing.timestamp > 0 && meta.timestamp > 0 && !timestampsDrift
+                    : true;
             return !(
                 existing.client_sequence > 0 &&
                 meta.clientSequence > 0 &&
                 existing.client_sequence === meta.clientSequence &&
-                !timestampsDrift
+                timestampsCompatible
             );
         }
 
@@ -470,13 +481,13 @@ export function isPrivateMetaHashCollision(
     return false;
 }
 
-export function isLegacySelfKeyedOutgoingEquivalence(
+export function resolveLegacySelfKeyedCanonicalPeer(
     existing: MessageFullIdentityRow,
     meta: MessageMeta,
     incomingDirection: number,
     existingData: string | null,
     allowReverse = false,
-): boolean {
+): number | null {
     if (
         existing.is_group !== 0 ||
         meta.isGroup ||
@@ -488,7 +499,7 @@ export function isLegacySelfKeyedOutgoingEquivalence(
         (existing.sequence <= 0 && existing.client_sequence <= 0) ||
         !existingData
     ) {
-        return false;
+        return null;
     }
 
     if (
@@ -497,32 +508,50 @@ export function isLegacySelfKeyedOutgoingEquivalence(
         meta.timestamp > 0 &&
         Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
     ) {
-        return false;
+        return null;
     }
 
     try {
         const parsed = JSON.parse(existingData) as JsonObject;
 
         if (parsed.post_type !== 'message_sent' || parsed.message_type !== 'private') {
-            return false;
+            return null;
         }
 
         const userId = toMessageInt(parsed.user_id);
         const targetId = toMessageInt(parsed.target_id);
 
         if (userId <= 0 || targetId <= 0) {
-            return false;
+            return null;
         }
 
         // Collision-resolved writes converge strictly one-way from a legacy self-keyed row
         // (`session_id = selfId`) to the canonical peer-keyed target (`meta.targetId = peerId`).
         // Direct `storeMeta` preserves `#659` bidirectional compatibility (`allowReverse = true`)
         // for explicit legacy self-keyed updates without wiping stored body/media.
-        return (
+        const matches =
             (existing.session_id === userId && meta.targetId === targetId) ||
-            (allowReverse && existing.session_id === targetId && meta.targetId === userId)
-        );
+            (allowReverse && existing.session_id === targetId && meta.targetId === userId);
+        return matches ? targetId : null;
     } catch {
-        return false;
+        return null;
     }
+}
+
+export function isLegacySelfKeyedOutgoingEquivalence(
+    existing: MessageFullIdentityRow,
+    meta: MessageMeta,
+    incomingDirection: number,
+    existingData: string | null,
+    allowReverse = false,
+): boolean {
+    return (
+        resolveLegacySelfKeyedCanonicalPeer(
+            existing,
+            meta,
+            incomingDirection,
+            existingData,
+            allowReverse,
+        ) !== null
+    );
 }

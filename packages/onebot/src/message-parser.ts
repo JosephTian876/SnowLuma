@@ -689,10 +689,12 @@ function withPerMessageMentionDedup(
                 return cached;
             }
 
-            const pending = Promise.resolve(resolveMentionUid(targetUin)).catch((error) => {
-                mentionUidCache.delete(targetUin);
-                throw error;
-            });
+            const pending = Promise.resolve()
+                .then(() => resolveMentionUid(targetUin))
+                .catch((error) => {
+                    mentionUidCache.delete(targetUin);
+                    throw error;
+                });
             mentionUidCache.set(targetUin, pending);
             return pending;
         },

@@ -270,6 +270,7 @@ export class ContactsApi {
 
         try {
             if (this.disposed) {
+                log.debug('friend profile query aborted after dispose: user=%d', uin);
                 throw new Error(`friend profile query aborted after dispose for ${uin}`);
             }
 
@@ -283,6 +284,10 @@ export class ContactsApi {
 
             return profile.profile ?? {};
         } catch (cause) {
+            if (this.disposed) {
+                throw cause;
+            }
+
             log.warn(
                 'friend profile query failed: user=%d error=%s',
                 uin,

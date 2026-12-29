@@ -98,6 +98,7 @@ export {
     type GroupHistorySyncState,
     type HistorySyncPrivateTarget,
     type HistorySyncState,
+    type MessageApiOptions,
     type PrivateHistorySyncState,
 } from './message';
 export {

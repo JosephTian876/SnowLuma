@@ -105,6 +105,7 @@ export class Bridge implements BridgeInterface {
             try {
                 await Promise.allSettled(this.pendingPackets_);
                 this.apis.contacts.dispose();
+                this.apis.message.dispose();
                 await this.identity.close();
             } finally {
                 this.events.clear();

@@ -347,4 +347,38 @@ describe('backfillReplyTarget', () => {
             { sequenceAuthoritative: false },
         );
     });
+
+    it('group: does not short-circuit when targetId holds an unrelated colliding event', async () => {
+        const targetId = hashMessageIdInt32(123, 700, GROUP_MESSAGE_EVENT);
+        const probedId = targetId + 1;
+        const store = {
+            ...fakeStore(false),
+            findEvent: vi.fn(async () => ({
+                message_id: targetId,
+                message_type: 'private',
+                user_id: 20002,
+            })),
+            storeEventResolved: vi.fn(async () => ({ stored: true, messageId: probedId })),
+        };
+        const getGroupMessageBySeq = vi.fn(async () => fetchedGroupMessage(123));
+        const ref = {
+            selfId: SELF,
+            converterCtx,
+            messageStore: store,
+            bridge: { apis: { message: { getGroupMessageBySeq } }, resolveUserUid: vi.fn() },
+        } as any;
+
+        await backfillReplyTarget(ref, groupEvent(123));
+
+        expect(getGroupMessageBySeq).toHaveBeenCalledOnce();
+        expect(store.storeEventResolved).toHaveBeenCalledOnce();
+        expect(store.storeEventResolved).toHaveBeenCalledWith(
+            targetId,
+            true,
+            700,
+            123,
+            GROUP_MESSAGE_EVENT,
+            expect.objectContaining({ message_type: 'group', group_id: 700, message_seq: 123 }),
+        );
+    });
 });

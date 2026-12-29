@@ -661,7 +661,16 @@ async function backfillGroupReply(
                 })
               : hashMessageIdInt32(reply.replySeq, session, GROUP_MESSAGE_EVENT);
 
-    if (await ref.messageStore.findEvent(targetId)) {
+    const existing = await ref.messageStore.findEvent(targetId);
+
+    if (
+        existing &&
+        ((toHistoryInt(existing.group_id) === session &&
+            toHistoryInt(existing.message_seq) === reply.replySeq) ||
+            (existing.message_type === undefined &&
+                existing.group_id === undefined &&
+                existing.message_seq === undefined))
+    ) {
         return targetId;
     }
 
@@ -1011,7 +1020,7 @@ async function cacheSelfSentMessage(
         // Persist before dispatch so `/get_msg` is immediately consistent for a
         // client reacting to the synthetic message_sent notification.
         if (typeof ref.messageStore.storeEventResolved === 'function') {
-            await ref.messageStore.storeEventResolved(
+            const { messageId: effectiveId } = await ref.messageStore.storeEventResolved(
                 messageId,
                 isGroup,
                 sessionId,
@@ -1020,6 +1029,10 @@ async function cacheSelfSentMessage(
                 event,
                 { sequenceAuthoritative, random },
             );
+
+            if (effectiveId !== messageId) {
+                event.message_id = effectiveId;
+            }
         } else {
             await ref.messageStore.storeEvent(
                 messageId,

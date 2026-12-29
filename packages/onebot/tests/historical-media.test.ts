@@ -2135,6 +2135,227 @@ describe('durable historical media', () => {
             expect(driftId).not.toBe(repro3Base);
             expect((await messages.findMeta(repro3Base))?.timestamp).toBe(1700000700);
             expect((await messages.findMeta(driftId))?.timestamp).toBe(1700001500);
+
+            // 8. Round-3 blocking #1: temp_message (dir=-1) <-> non-NT friend_message (dir=0)
+            // within 300s must NOT cross-match via findExistingMessageIdLocked in either order.
+            const tmpToFriendBase = hashMessageIdInt32(601, 20003, PRIVATE_MESSAGE_EVENT);
+            const tmpFirstId = await messages.storeMetaResolved(tmpToFriendBase, {
+                isGroup: false,
+                targetId: 20003,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 601,
+                random: 11,
+                timestamp: 1700002000,
+            });
+            const nonNtFriendSecondId = await messages.storeMetaResolved(tmpToFriendBase, {
+                isGroup: false,
+                targetId: 20003,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 601,
+                privateDirection: 'incoming',
+                random: 12,
+                timestamp: 1700002010,
+            });
+            expect(tmpFirstId).toBe(tmpToFriendBase);
+            expect(nonNtFriendSecondId).not.toBe(tmpFirstId);
+            expect((await messages.findMeta(tmpFirstId))?.privateDirection).toBeUndefined();
+            expect((await messages.findMeta(nonNtFriendSecondId))?.privateDirection).toBe(
+                'incoming',
+            );
+
+            // Reverse order: non-NT friend_message first, then temp_message within 300s.
+            const friendToTmpBase = hashMessageIdInt32(602, 20004, PRIVATE_MESSAGE_EVENT);
+            const friendFirstId = await messages.storeMetaResolved(friendToTmpBase, {
+                isGroup: false,
+                targetId: 20004,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 602,
+                privateDirection: 'incoming',
+                random: 13,
+                timestamp: 1700002100,
+            });
+            const tmpSecondId = await messages.storeMetaResolved(friendToTmpBase, {
+                isGroup: false,
+                targetId: 20004,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 602,
+                random: 14,
+                timestamp: 1700002110,
+            });
+            expect(friendFirstId).toBe(friendToTmpBase);
+            expect(tmpSecondId).not.toBe(friendFirstId);
+            expect((await messages.findMeta(friendFirstId))?.privateDirection).toBe('incoming');
+            expect((await messages.findMeta(tmpSecondId))?.privateDirection).toBeUndefined();
+
+            // 9. Round-3 blocking #2: storeEventResolved persists client_sequence and random,
+            // guaranteeing idempotency across repeated calls and subsequent storeMetaResolved.
+            const idemGroupRes1 = await messages.storeEventResolved(
+                repro1Base,
+                true,
+                100,
+                0,
+                GROUP_MESSAGE_EVENT,
+                { ...opaqueFileEv, message_id: repro1Base },
+                { sequenceAuthoritative: false, random: 777 },
+            );
+            expect(idemGroupRes1.messageId).toBe(repro1Res.messageId);
+            expect((await messages.findMeta(repro1Res.messageId))?.random).toBe(777);
+            const idemGroupMetaId = await messages.storeMetaResolved(repro1Base, {
+                isGroup: true,
+                targetId: 100,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 777,
+                timestamp: 1700000505,
+            });
+            expect(idemGroupMetaId).toBe(repro1Res.messageId);
+
+            const idemPrivRes2 = await messages.storeEventResolved(
+                repro2Base,
+                false,
+                20002,
+                0,
+                PRIVATE_MESSAGE_EVENT,
+                { ...m2Clobber, message_id: repro2Base },
+            );
+            expect(idemPrivRes2.messageId).toBe(repro2Res.messageId);
+            expect((await messages.findMeta(repro2Res.messageId))?.clientSequence).toBe(999);
+            const idemPrivMetaId = await messages.storeMetaResolved(repro2Base, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 999,
+                privateDirection: 'incoming',
+                random: 0,
+                timestamp: 1700000610,
+            });
+            expect(idemPrivMetaId).toBe(repro2Res.messageId);
+
+            // 10. Round-3 blocking #3: storeHistoryEvent with legacy directionless meta (seq=0)
+            // and storeEventResolved on legacy self-keyed outgoing rows preserve clientSequence/random/media.
+            const legacyHistId = 456789;
+            const legacyMeta = {
+                isGroup: false,
+                targetId: 20005,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 808,
+                random: 909,
+                timestamp: 1700002200,
+            };
+            const legacyEvent: JsonObject = {
+                time: 1700002200,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20005,
+                message_id: legacyHistId,
+                message_seq: 808,
+                message: [{ type: 'text', data: { text: 'legacy backfill' } }],
+            };
+            await expect(
+                messages.storeHistoryEvent(
+                    legacyHistId,
+                    false,
+                    20005,
+                    0,
+                    PRIVATE_MESSAGE_EVENT,
+                    legacyEvent,
+                    { sequenceAuthoritative: false, meta: legacyMeta },
+                ),
+            ).resolves.toBe(true);
+            expect(await messages.findMeta(legacyHistId)).toMatchObject({
+                clientSequence: 808,
+                random: 909,
+                privateDirection: 'incoming',
+            });
+
+            // Legacy self-keyed outgoing row (session_id=selfId, target_id=peerId) must merge
+            // via storeEventResolved without wiping clientSequence/random/media_data.
+            const legacySelfKeyedId = 567890;
+            const selfImg = await elementsToOneBotSegments(
+                converter(media),
+                [
+                    {
+                        type: 'image',
+                        ...image,
+                        isGroup: false,
+                        sessionId: 20006,
+                        fileId: 'self-legacy.png',
+                        md5Hex: 'ff'.repeat(16),
+                    },
+                ],
+                false,
+                20006,
+            );
+            await messages.storeMeta(legacySelfKeyedId, {
+                isGroup: false,
+                targetId: 10001,
+                sequence: 7000,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 701,
+                privateDirection: 'outgoing',
+                random: 702,
+                timestamp: 1700002300,
+            });
+            await messages.storeEvent(
+                legacySelfKeyedId,
+                false,
+                10001,
+                7000,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700002300,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: 20006,
+                    message_id: legacySelfKeyedId,
+                    message_seq: 701,
+                    message: selfImg,
+                },
+            );
+            const mergedSelfRes = await messages.storeEventResolved(
+                legacySelfKeyedId,
+                false,
+                20006,
+                7000,
+                PRIVATE_NT_MESSAGE_EVENT,
+                {
+                    time: 1700002300,
+                    post_type: 'message_sent',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 10001,
+                    target_id: 20006,
+                    message_id: legacySelfKeyedId,
+                    message_seq: 701,
+                    message: selfImg,
+                },
+            );
+            expect(mergedSelfRes).toEqual({ stored: true, messageId: legacySelfKeyedId });
+            expect(await messages.findMeta(legacySelfKeyedId)).toMatchObject({
+                clientSequence: 701,
+                random: 702,
+            });
+            expect((await messages.findMedia(legacySelfKeyedId))?.[0]?.md5Hex).toBe(
+                'ff'.repeat(16),
+            );
         } finally {
             await media.close();
             await messages.close();

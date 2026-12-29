@@ -285,10 +285,7 @@ async function cacheGroupMessageMeta(
         random: event.msgId,
         timestamp: event.time,
     });
-    return typeof storedId === 'number' &&
-        Number.isInteger(storedId) &&
-        storedId !== 0 &&
-        storedId !== baseId
+    return typeof storedId === 'number' && Number.isInteger(storedId) && storedId !== 0
         ? storedId
         : undefined;
 }
@@ -325,10 +322,7 @@ async function cachePrivateMessageMeta(
         random,
         timestamp,
     });
-    return typeof storedId === 'number' &&
-        Number.isInteger(storedId) &&
-        storedId !== 0 &&
-        storedId !== baseId
+    return typeof storedId === 'number' && Number.isInteger(storedId) && storedId !== 0
         ? storedId
         : undefined;
 }

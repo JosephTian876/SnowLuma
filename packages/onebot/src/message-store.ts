@@ -168,8 +168,14 @@ export class MessageStore {
            event_name = excluded.event_name,
            client_sequence = excluded.client_sequence,
            private_direction = excluded.private_direction,
-           random = excluded.random,
-           timestamp = excluded.timestamp,
+           random = CASE
+             WHEN excluded.random != 0 THEN excluded.random
+             ELSE messages.random
+           END,
+           timestamp = CASE
+             WHEN excluded.timestamp > 0 THEN excluded.timestamp
+             ELSE messages.timestamp
+           END,
            classification_version = excluded.classification_version`,
             );
 
@@ -452,22 +458,32 @@ export class MessageStore {
         if (writeMode === 'replace') {
             isHashCollision = previous !== undefined;
         } else if (writeMode === 'check' && previous !== undefined) {
-            const matchesLiveNtSlot =
+            const preservesExistingNonNtPositiveSeq =
                 !isGroup &&
-                previous.event_name === PRIVATE_NT_MESSAGE_EVENT &&
-                eventName !== PRIVATE_NT_MESSAGE_EVENT;
+                eventName !== PRIVATE_NT_MESSAGE_EVENT &&
+                previous.event_name === eventName &&
+                previous.sequence > 0 &&
+                previous.sequence === sequence;
+            const normalizeNonNtPrivate =
+                !isGroup &&
+                eventName !== PRIVATE_NT_MESSAGE_EVENT &&
+                !preservesExistingNonNtPositiveSeq;
             const lookupKey: MessageIdLookupKey = {
                 isGroup,
                 sessionId,
-                sequence: matchesLiveNtSlot ? 0 : sequence,
+                sequence: normalizeNonNtPrivate ? 0 : sequence,
                 eventName,
                 clientSequence: isGroup
                     ? 0
-                    : matchesLiveNtSlot
+                    : normalizeNonNtPrivate
                       ? eventClientSequence > 0
                           ? eventClientSequence
                           : sequence
-                      : storedClientSequence,
+                      : preservesExistingNonNtPositiveSeq &&
+                          previous.client_sequence > 0 &&
+                          eventClientSequence === previous.client_sequence
+                        ? eventClientSequence
+                        : storedClientSequence,
                 privateDirection: privateDirectionName,
                 ...(options.random !== undefined ? { random: options.random } : {}),
                 timestamp,
@@ -1325,35 +1341,25 @@ export class MessageStore {
             const privateDirection = encodePrivateDirection(meta.privateDirection);
             const existing = (await this.stmtFindIdentity.get(messageId)) as
                 MessageFullIdentityRow | undefined;
-            let isHashCollision =
-                existing !== undefined && isMetaHashCollision(existing, meta, privateDirection);
-
-            if (
-                isHashCollision &&
+            const lookupKey: MessageIdLookupKey = {
+                isGroup: meta.isGroup,
+                sessionId: meta.targetId,
+                sequence: meta.sequence,
+                eventName: meta.eventName,
+                clientSequence: meta.clientSequence,
+                privateDirection: meta.privateDirection,
+                random: meta.random,
+                timestamp: meta.timestamp,
+                baseMessageId: messageId,
+            };
+            const isHashCollision =
                 existing !== undefined &&
-                existing.is_group === 0 &&
-                !meta.isGroup &&
-                existing.private_direction === 1 &&
-                privateDirection === 1 &&
-                existing.session_id !== meta.targetId &&
-                existing.sequence === meta.sequence &&
-                existing.client_sequence === meta.clientSequence &&
-                (existing.sequence > 0 || existing.client_sequence > 0)
-            ) {
-                const row = (await this.stmtFindEvent.get(messageId)) as
-                    { data: string } | undefined;
-
-                if (
-                    isLegacySelfKeyedOutgoingEquivalence(
-                        existing,
-                        meta,
-                        privateDirection,
-                        row?.data ?? null,
-                    )
-                ) {
-                    isHashCollision = false;
-                }
-            }
+                (await this.isKeySlotCollisionLocked(
+                    messageId,
+                    existing,
+                    lookupKey,
+                    privateDirection,
+                ));
 
             if (
                 !meta.isGroup &&
@@ -1484,7 +1490,15 @@ export class MessageStore {
     ): Promise<boolean> {
         const snapshot = snapshotMessageEvent(event);
         const { meta, ...eventOptions } = options;
-        const metaCopy = meta ? { ...meta } : undefined;
+        const inferredDirection = eventPrivateDirectionName(isGroup, snapshot);
+        const metaCopy = meta
+            ? {
+                  ...meta,
+                  ...(meta.privateDirection === undefined && inferredDirection !== undefined
+                      ? { privateDirection: inferredDirection }
+                      : {}),
+              }
+            : undefined;
         const result = await this.db.serial(async () => {
             await this.initialization;
             return this.runInImmediateTransaction(async () => {
@@ -2186,10 +2200,11 @@ function isMetaHashCollision(
         }
 
         return !(
-            existing.client_sequence === 0 &&
-            meta.clientSequence > 0 &&
-            existing.sequence === meta.clientSequence &&
             existing.event_name === meta.eventName &&
+            meta.clientSequence > 0 &&
+            (existing.client_sequence > 0
+                ? existing.client_sequence === meta.clientSequence
+                : existing.sequence === meta.clientSequence) &&
             !timestampsDrift
         );
     }
@@ -2199,11 +2214,18 @@ function isMetaHashCollision(
             return true;
         }
 
-        if (meta.clientSequence > 0 && existing.client_sequence !== meta.clientSequence) {
-            return true;
+        if (meta.clientSequence > 0) {
+            return existing.client_sequence !== meta.clientSequence || timestampsDrift;
         }
 
-        if (meta.clientSequence === 0 && existing.client_sequence !== meta.sequence) {
+        // Only compare `existing.client_sequence` against `meta.sequence` within the
+        // same non-NT namespace; never match a conversation-wide NT sequence against
+        // a non-NT sender-local `client_sequence`.
+        if (
+            meta.eventName === PRIVATE_NT_MESSAGE_EVENT ||
+            existing.event_name !== meta.eventName ||
+            existing.client_sequence !== meta.sequence
+        ) {
             return true;
         }
 

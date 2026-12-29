@@ -324,4 +324,57 @@ describe('SingleFlightCache', () => {
         await expect(cache.get('key')).resolves.toBe('recovered');
         expect(load).toHaveBeenCalledTimes(2);
     });
+
+    it('peek returns fresh values, joins in-flight loads, evicts expired entries, and stays inert on misses or after dispose', async () => {
+        vi.useFakeTimers();
+
+        try {
+            let resolvePending!: (value: string) => void;
+            const load = vi
+                .fn<() => Promise<string>>()
+                .mockResolvedValueOnce('warm')
+                .mockImplementationOnce(
+                    () =>
+                        new Promise<string>((resolve) => {
+                            resolvePending = resolve;
+                        }),
+                );
+            const cache = createSingleFlightCache<string, string>({
+                ttlMs: 1_000,
+                load,
+            });
+
+            // Cold miss: returns undefined without calling load or scheduling a timer.
+            expect(cache.peek('missing')).toBeUndefined();
+            expect(load).not.toHaveBeenCalled();
+            expect(vi.getTimerCount()).toBe(0);
+
+            // Warm hit: returns cached value synchronously without reloading.
+            expect(await cache.get('a')).toBe('warm');
+            expect(cache.peek('a')).toBe('warm');
+            expect(load).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(1);
+
+            // Expiry: evicts stale entry and cancels expiry timer when cache becomes empty.
+            vi.setSystemTime(Date.now() + 1_000);
+            expect(cache.peek('a')).toBeUndefined();
+            expect(vi.getTimerCount()).toBe(0);
+
+            // In-flight load: peek joins the existing promise without starting a second load.
+            const inflight = cache.get('b');
+            const peeked = cache.peek('b');
+            expect(peeked).toBe(inflight);
+            expect(load).toHaveBeenCalledTimes(2);
+            resolvePending('inflight-ok');
+            expect(await peeked).toBe('inflight-ok');
+            expect(cache.peek('b')).toBe('inflight-ok');
+
+            // After dispose: always returns undefined.
+            cache.dispose();
+            expect(cache.peek('b')).toBeUndefined();
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });

@@ -3916,15 +3916,43 @@ export const actions = [
                 p.text,
                 p.chat_type,
             );
-            const messageId =
-                'resolveMessageId' in ctx && typeof ctx.resolveMessageId === 'function'
-                    ? await ctx.resolveMessageId({
-                          isGroup: true,
-                          sessionId: p.group_id,
-                          sequence: receipt.sequence,
-                          eventName: GROUP_MESSAGE_EVENT,
-                      })
-                    : hashMessageIdInt32(receipt.sequence, p.group_id, GROUP_MESSAGE_EVENT);
+            const baseId = hashMessageIdInt32(receipt.sequence, p.group_id, GROUP_MESSAGE_EVENT);
+            let messageId = baseId;
+
+            if (typeof ctx.cacheMessageMetas === 'function') {
+                const resolvedIds = await ctx.cacheMessageMetas([
+                    {
+                        messageId: baseId,
+                        meta: {
+                            isGroup: true,
+                            targetId: p.group_id,
+                            sequence: receipt.sequence,
+                            sequenceAuthoritative: true,
+                            eventName: GROUP_MESSAGE_EVENT,
+                            clientSequence: 0,
+                            random: 0,
+                            timestamp: 0,
+                        },
+                    },
+                ]);
+                const resolvedId = Array.isArray(resolvedIds) ? resolvedIds[0] : undefined;
+
+                if (
+                    typeof resolvedId === 'number' &&
+                    Number.isInteger(resolvedId) &&
+                    resolvedId !== 0
+                ) {
+                    messageId = resolvedId;
+                }
+            } else if ('resolveMessageId' in ctx && typeof ctx.resolveMessageId === 'function') {
+                messageId = await ctx.resolveMessageId({
+                    isGroup: true,
+                    sessionId: p.group_id,
+                    sequence: receipt.sequence,
+                    eventName: GROUP_MESSAGE_EVENT,
+                });
+            }
+
             return okResponse({
                 message_id: messageId,
             });

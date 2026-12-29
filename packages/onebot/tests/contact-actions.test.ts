@@ -1153,49 +1153,37 @@ describe('onebot/contact-actions / getStrangerInfo', () => {
         expect(fetchUserProfile).not.toHaveBeenCalled();
     });
 
-    it('coalesces concurrent bursts and deduplicates short-window sequential getStrangerInfo calls without stale long caching', async () => {
-        vi.useFakeTimers();
+    it('coalesces concurrent in-flight getStrangerInfo bursts without maintaining a duplicate TTL cache', async () => {
+        let releaseProfile!: () => void;
+        let callCount = 0;
+        const fetchUserProfile = vi.fn(async () => {
+            callCount += 1;
 
-        try {
-            let releaseProfile!: () => void;
-            let callCount = 0;
-            const fetchUserProfile = vi.fn(async () => {
-                callCount += 1;
+            if (callCount === 1) {
+                await new Promise<void>((resolve) => {
+                    releaseProfile = resolve;
+                });
+            }
 
-                if (callCount === 1) {
-                    await new Promise<void>((resolve) => {
-                        releaseProfile = resolve;
-                    });
-                }
+            return makeProfile(55556, `Nick-${callCount}`);
+        });
+        const bridge = fakeBridge({ fetchUserProfile });
 
-                return makeProfile(55556, `Nick-${callCount}`);
-            });
-            const bridge = fakeBridge({ fetchUserProfile });
+        // 8 simultaneous calls within 1ms coalesce onto one upstream fetch
+        const burst = Array.from({ length: 8 }, () => getStrangerInfo(bridge, 55556));
+        await Promise.resolve();
+        releaseProfile();
+        const burstResults = await Promise.all(burst);
+        expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+        expect(burstResults.every((entry) => entry?.nickname === 'Nick-1')).toBe(true);
+        burstResults[0]!.nickname = 'caller-mutated';
+        expect(burstResults[1]!.nickname).toBe('Nick-1');
 
-            // 8 simultaneous calls within 1ms coalesce onto one upstream fetch
-            const burst = Array.from({ length: 8 }, () => getStrangerInfo(bridge, 55556));
-            await Promise.resolve();
-            releaseProfile();
-            const burstResults = await Promise.all(burst);
-            expect(fetchUserProfile).toHaveBeenCalledTimes(1);
-            expect(burstResults.every((entry) => entry?.nickname === 'Nick-1')).toBe(true);
-            burstResults[0]!.nickname = 'caller-mutated';
-            expect(burstResults[1]!.nickname).toBe('Nick-1');
-
-            // Sequential repeat within the short 5s burst window reuses the fresh snapshot
-            await vi.advanceTimersByTimeAsync(1_000);
-            const repeated = await getStrangerInfo(bridge, 55556);
-            expect(repeated?.nickname).toBe('Nick-1');
-            expect(fetchUserProfile).toHaveBeenCalledTimes(1);
-
-            // After the 5s window expires, a fresh live profile is fetched
-            await vi.advanceTimersByTimeAsync(4_001);
-            const refreshed = await getStrangerInfo(bridge, 55556);
-            expect(refreshed?.nickname).toBe('Nick-2');
-            expect(fetchUserProfile).toHaveBeenCalledTimes(2);
-        } finally {
-            vi.useRealTimers();
-        }
+        // After the in-flight promise settles, sequential calls delegate to ContactsApi
+        // (the sole owner of the 5s SingleFlightCache TTL and Bridge.dispose() lifecycle).
+        const followUp = await getStrangerInfo(bridge, 55556);
+        expect(followUp?.nickname).toBe('Nick-2');
+        expect(fetchUserProfile).toHaveBeenCalledTimes(2);
     });
 
     it('does not cache error-fallback getStrangerInfo responses across subsequent calls', async () => {

@@ -166,6 +166,9 @@ export class ContactsApi {
         createSingleFlightCache({
             ttlMs: QIDIAN_CORP_INFO_TTL_MS,
             load: (uin) => fetchQidianCorpInfoWire(this.ctx, uin),
+            // Best-effort wire failures return null; leave null uncached so transient
+            // errors retry immediately while still coalescing concurrent in-flight bursts.
+            shouldCache: (corp) => corp !== null,
         });
     private robotUinRangesPromise_: Promise<RobotUinRangeSnapshot> | null = null;
     readonly groupInvites = new GroupInviteTracker();
@@ -260,7 +263,7 @@ export class ContactsApi {
         }
 
         try {
-            const profile = await this.fetchUserProfileUncached(uin);
+            const profile = await this.fetchUserProfile(uin);
 
             return profile.profile ?? {};
         } catch (cause) {

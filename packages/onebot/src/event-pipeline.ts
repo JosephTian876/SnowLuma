@@ -429,7 +429,7 @@ async function handleTempMessage(
         event.senderUin,
         event.msgSeq,
         event.ntMsgSeq ?? 0,
-        event.clientSeq ?? 0,
+        event.clientSeq ?? event.msgSeq,
         event.time,
         0,
         event.sequenceAuthoritative !== false,

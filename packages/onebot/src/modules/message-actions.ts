@@ -622,7 +622,7 @@ async function backfillPrivateReply(
             json,
             { sequenceAuthoritative: knownMeta.sequenceAuthoritative, meta: knownMeta },
         );
-        return persisted ? storedId : 0;
+        return persisted ? toHistoryInt(json.message_id) || storedId : 0;
     }
 
     log.trace(
@@ -685,6 +685,19 @@ async function backfillGroupReply(
 
         if (json) {
             json.message_id = targetId;
+
+            if (typeof ref.messageStore.storeEventResolved === 'function') {
+                const { messageId: effectiveId } = await ref.messageStore.storeEventResolved(
+                    targetId,
+                    true,
+                    session,
+                    reply.replySeq,
+                    GROUP_MESSAGE_EVENT,
+                    json,
+                );
+                return effectiveId;
+            }
+
             await ref.messageStore.storeEvent(
                 targetId,
                 true,
@@ -718,6 +731,20 @@ async function backfillGroupReply(
         true,
         session,
     );
+
+    if (typeof ref.messageStore.storeEventResolved === 'function') {
+        const { messageId: effectiveId } = await ref.messageStore.storeEventResolved(
+            targetId,
+            true,
+            session,
+            reply.replySeq,
+            GROUP_MESSAGE_EVENT,
+            fallback,
+            { sequenceAuthoritative: false },
+        );
+        return effectiveId;
+    }
+
     await ref.messageStore.storeEvent(
         targetId,
         true,
@@ -979,15 +1006,28 @@ async function cacheSelfSentMessage(
 
         // Persist before dispatch so `/get_msg` is immediately consistent for a
         // client reacting to the synthetic message_sent notification.
-        await ref.messageStore.storeEvent(
-            messageId,
-            isGroup,
-            sessionId,
-            sequence,
-            eventName,
-            event,
-            { sequenceAuthoritative },
-        );
+        if (typeof ref.messageStore.storeEventResolved === 'function') {
+            await ref.messageStore.storeEventResolved(
+                messageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+                { sequenceAuthoritative },
+            );
+        } else {
+            await ref.messageStore.storeEvent(
+                messageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+                { sequenceAuthoritative },
+            );
+        }
+
         return event;
     } catch (err) {
         // Never turn a successful QQ send into a failed Action after the fact.

@@ -3,7 +3,6 @@ import type { MessageStore } from './message-store';
 import {
     GROUP_MESSAGE_EVENT,
     PRIVATE_MESSAGE_EVENT,
-    PRIVATE_NT_MESSAGE_EVENT,
     PRIVATE_SENT_MESSAGE_EVENT,
     hashMessageIdInt32,
 } from './message-id';
@@ -44,20 +43,27 @@ export function createMessageIdResolver(
             return storedId ?? 0;
         }
 
-        const effectiveEventName =
-            resolvedEventName === PRIVATE_SENT_MESSAGE_EVENT
-                ? PRIVATE_NT_MESSAGE_EVENT
-                : resolvedEventName;
-
         if (store.resolveMessageId) {
+            const isPrivateNonNt =
+                !isGroup &&
+                (resolvedEventName === PRIVATE_MESSAGE_EVENT ||
+                    resolvedEventName === PRIVATE_SENT_MESSAGE_EVENT);
             return store.resolveMessageId({
                 isGroup,
                 sessionId,
-                sequence,
-                eventName: effectiveEventName,
+                sequence: isPrivateNonNt ? 0 : sequence,
+                eventName: resolvedEventName,
+                ...(isPrivateNonNt
+                    ? {
+                          clientSequence: sequence,
+                          ...(resolvedEventName === PRIVATE_SENT_MESSAGE_EVENT
+                              ? { privateDirection: 'outgoing' as const }
+                              : {}),
+                      }
+                    : {}),
             });
         }
 
-        return hashMessageIdInt32(sequence, sessionId, effectiveEventName);
+        return hashMessageIdInt32(sequence, sessionId, resolvedEventName);
     };
 }

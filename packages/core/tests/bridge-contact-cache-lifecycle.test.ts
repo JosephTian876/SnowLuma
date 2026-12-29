@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IdentityService } from '@snowluma/protocol/identity-service';
+import { FetchFriendListPage } from '@snowluma/protocol/oidb-services/contacts/fetch-friend-list-page';
 import { FetchGroupMemberListPage } from '@snowluma/protocol/oidb-services/contacts/fetch-group-member-list-page';
 import { FetchRobotUinRanges } from '@snowluma/protocol/oidb-services/contacts/fetch-robot-uin-ranges';
 import { FetchUserProfile } from '@snowluma/protocol/oidb-services/contacts/fetch-user-profile';
 import { FetchUserProfileByUid } from '@snowluma/protocol/oidb-services/contacts/fetch-user-profile-by-uid';
+import * as qidianCorpModule from '@snowluma/protocol/services/qidian/fetch-corp-info';
 import type { UserProfileInfo } from '@snowluma/protocol/qq-info';
 import { Bridge } from '../src/bridge/bridge';
 
@@ -161,5 +163,61 @@ describe('Bridge contact cache lifecycle', () => {
             await bridge.dispose();
             expect(vi.getTimerCount()).toBe(0);
         }
+    });
+
+    it('does not cache transient null qidian corp failures and shares userProfileCache with fetchFriendList(withProfile)', async () => {
+        vi.useFakeTimers();
+        const bridge = new Bridge(IdentityService.memory('10001'));
+        const corp = {
+            name: 'Acme Corp',
+            intro: '',
+            website: '',
+            slogan: '',
+            address: '',
+            phone: '',
+            email: '',
+        };
+        const fetchCorp = vi
+            .spyOn(qidianCorpModule, 'fetchQidianCorpInfo')
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(corp);
+        const loadProfile = vi
+            .spyOn(FetchUserProfile, 'invoke')
+            .mockResolvedValue({ ...makeProfile(30001, 'FriendA'), profile: { city: 'Shenzhen' } });
+        vi.spyOn(FetchFriendListPage, 'invoke').mockResolvedValue({
+            entries: [
+                {
+                    friend: {
+                        uin: 30001,
+                        uid: 'u_30001',
+                        nickname: 'FriendA',
+                        remark: '',
+                    },
+                    categoryId: 0,
+                },
+            ],
+            categories: [],
+        });
+
+        try {
+            // Transient null qidian lookup must not poison the 5s cache.
+            expect(await bridge.apis.contacts.fetchQidianCorpInfo(30001)).toBeNull();
+            expect(await bridge.apis.contacts.fetchQidianCorpInfo(30001)).toEqual(corp);
+            expect(fetchCorp).toHaveBeenCalledTimes(2);
+            // Successful corp lookup IS cached for 5s.
+            expect(await bridge.apis.contacts.fetchQidianCorpInfo(30001)).toEqual(corp);
+            expect(fetchCorp).toHaveBeenCalledTimes(2);
+
+            // Warm userProfileCache, then enrich friend list within 5s -> reuses userProfileCache.
+            await bridge.apis.contacts.fetchUserProfile(30001);
+            const enriched = await bridge.apis.contacts.fetchFriendList({ withProfile: true });
+            expect(enriched[0]?.profile?.city).toBe('Shenzhen');
+            expect(loadProfile).toHaveBeenCalledTimes(1);
+        } finally {
+            await bridge.dispose();
+            expect(vi.getTimerCount()).toBe(0);
+        }
+
+        await expect(bridge.apis.contacts.fetchUserProfile(30001)).rejects.toThrow('disposed');
     });
 });

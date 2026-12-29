@@ -185,7 +185,7 @@ export class MessageStore {
             );
 
             this.stmtFindMedia = this.db.prepare(
-                'SELECT is_group, session_id, sequence, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
+                'SELECT is_group, session_id, sequence, event_name, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
             );
             this.stmtFindIdentity = this.db.prepare(
                 'SELECT is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, media_data FROM messages WHERE message_hash = ?',
@@ -356,82 +356,164 @@ export class MessageStore {
         options = { ...options };
         return this.db.serial(async () => {
             await this.initialization;
+            return this.storeEventLocked(
+                messageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+                options,
+            );
+        });
+    }
 
-            if (!isValidMessageId(messageId)) {
-                return false;
-            }
-
-            const json = JSON.stringify(event);
-            const timestamp = toInt(event.time);
-            const privateDirection = eventPrivateDirection(isGroup, event);
-            const eventClientSequence = toInt(event.message_seq);
-            const previous = (await this.stmtFindMedia.get(messageId)) as
-                MessageIdentityRow | undefined;
-            const isHashCollision =
-                previous !== undefined &&
-                isEventHashCollision(
-                    previous,
+    /**
+     * Atomically resolve any 32-bit `message_hash` collision and persist the
+     * event inside one `BEGIN IMMEDIATE` transaction, preserving unrelated
+     * occupants and returning the effective stored `messageId`.
+     */
+    async storeEventResolved(
+        baseMessageId: number,
+        isGroup: boolean,
+        sessionId: number,
+        sequence: number,
+        eventName: string,
+        event: JsonObject,
+        options: StoreEventOptions = {},
+    ): Promise<{ stored: boolean; messageId: number }> {
+        const snapshot = snapshotMessageEvent(event);
+        const opts = { ...options };
+        const result = await this.db.serial(async () => {
+            await this.initialization;
+            return this.runInImmediateTransaction(() =>
+                this.storeEventResolvedLocked(
+                    baseMessageId,
                     isGroup,
                     sessionId,
                     sequence,
-                    privateDirection,
-                    eventClientSequence,
-                );
+                    eventName,
+                    snapshot,
+                    opts,
+                ),
+            );
+        });
 
-            if (privateDirection >= 0) {
-                const matchedExistingClientSequence =
-                    !isHashCollision &&
-                    previous !== undefined &&
-                    previous.is_group === 0 &&
-                    previous.session_id === sessionId &&
-                    previous.client_sequence > 0
-                        ? previous.client_sequence
-                        : 0;
-                const clientSequence =
-                    matchedExistingClientSequence > 0
-                        ? matchedExistingClientSequence
-                        : eventClientSequence;
+        if (result.stored && result.messageId !== baseMessageId) {
+            event.message_id = result.messageId;
+        }
 
-                if (
-                    clientSequence > 0 &&
-                    (await this.isPrivateMessageRecalled(
-                        sessionId,
-                        clientSequence,
-                        privateDirection === 1,
-                        timestamp,
-                    ))
-                ) {
-                    if (!isHashCollision) {
-                        await this.stmtDeleteMessage.run(messageId);
-                    }
+        return result;
+    }
 
-                    log.debug(
-                        'suppressed recalled private event: peer=%d clientSeq=%d self=%s messageId=%d',
-                        sessionId,
-                        clientSequence,
-                        String(privateDirection === 1),
-                        messageId,
-                    );
-                    return false;
-                }
-            }
+    private async storeEventLocked(
+        messageId: number,
+        isGroup: boolean,
+        sessionId: number,
+        sequence: number,
+        eventName: string,
+        event: JsonObject,
+        options: StoreEventOptions = {},
+    ): Promise<boolean> {
+        if (!isValidMessageId(messageId)) {
+            return false;
+        }
 
-            const nextMedia = serializeMessageMedia(event);
+        const json = JSON.stringify(event);
+        const timestamp = toInt(event.time);
+        const privateDirection = eventPrivateDirection(isGroup, event);
+        const eventClientSequence = toInt(event.message_seq);
+        const previous = (await this.stmtFindMedia.get(messageId)) as
+            MessageIdentityRow | undefined;
+        const isHashCollision =
+            previous !== undefined &&
+            isEventHashCollision(
+                previous,
+                isGroup,
+                sessionId,
+                sequence,
+                privateDirection,
+                eventClientSequence,
+            );
 
-            if (isHashCollision) {
-                log.warn(
-                    'message_hash collision on storeEvent: messageId=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); replacing stored row',
-                    messageId,
-                    previous.is_group,
-                    previous.session_id,
-                    previous.sequence,
-                    previous.client_sequence,
-                    isGroup ? 1 : 0,
+        if (privateDirection >= 0) {
+            const matchedExistingClientSequence =
+                !isHashCollision &&
+                previous !== undefined &&
+                previous.is_group === 0 &&
+                previous.session_id === sessionId &&
+                previous.client_sequence > 0
+                    ? previous.client_sequence
+                    : 0;
+            const clientSequence =
+                matchedExistingClientSequence > 0
+                    ? matchedExistingClientSequence
+                    : eventClientSequence;
+
+            if (
+                clientSequence > 0 &&
+                (await this.isPrivateMessageRecalled(
                     sessionId,
-                    sequence,
-                    eventClientSequence,
+                    clientSequence,
+                    privateDirection === 1,
+                    timestamp,
+                ))
+            ) {
+                if (!isHashCollision) {
+                    await this.stmtDeleteMessage.run(messageId);
+                }
+
+                log.debug(
+                    'suppressed recalled private event: peer=%d clientSeq=%d self=%s messageId=%d',
+                    sessionId,
+                    clientSequence,
+                    String(privateDirection === 1),
+                    messageId,
                 );
-                await this.stmtReplaceEvent.run(
+                return false;
+            }
+        }
+
+        const nextMedia = serializeMessageMedia(event);
+
+        if (isHashCollision) {
+            log.warn(
+                'message_hash collision on storeEvent: messageId=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); replacing stored row',
+                messageId,
+                previous.is_group,
+                previous.session_id,
+                previous.sequence,
+                previous.client_sequence,
+                isGroup ? 1 : 0,
+                sessionId,
+                sequence,
+                eventClientSequence,
+            );
+            await this.stmtReplaceEvent.run(
+                messageId,
+                isGroup ? 1 : 0,
+                sessionId,
+                sequence,
+                options.sequenceAuthoritative === false ? 0 : 1,
+                eventName,
+                privateDirection,
+                timestamp,
+                json,
+                nextMedia,
+            );
+        } else {
+            const { media, conflicted } = mergeMessageMediaWithStatus(
+                previous?.media_data ?? null,
+                nextMedia,
+            );
+
+            if (conflicted) {
+                log.warn(
+                    'preserving existing event and media due to media metadata conflict on storeEvent: messageId=%d',
+                    messageId,
+                );
+            } else {
+                await this.stmtStoreEvent.run(
                     messageId,
                     isGroup ? 1 : 0,
                     sessionId,
@@ -441,37 +523,134 @@ export class MessageStore {
                     privateDirection,
                     timestamp,
                     json,
-                    nextMedia,
+                    media,
                 );
-            } else {
-                const { media, conflicted } = mergeMessageMediaWithStatus(
-                    previous?.media_data ?? null,
-                    nextMedia,
-                );
-
-                if (conflicted) {
-                    log.warn(
-                        'preserving existing event and media due to media metadata conflict on storeEvent: messageId=%d',
-                        messageId,
-                    );
-                } else {
-                    await this.stmtStoreEvent.run(
-                        messageId,
-                        isGroup ? 1 : 0,
-                        sessionId,
-                        sequence,
-                        options.sequenceAuthoritative === false ? 0 : 1,
-                        eventName,
-                        privateDirection,
-                        timestamp,
-                        json,
-                        media,
-                    );
-                }
             }
+        }
 
-            return true;
-        });
+        return true;
+    }
+
+    private async storeEventResolvedLocked(
+        baseMessageId: number,
+        isGroup: boolean,
+        sessionId: number,
+        sequence: number,
+        eventName: string,
+        event: JsonObject,
+        options: StoreEventOptions = {},
+    ): Promise<{ stored: boolean; messageId: number }> {
+        if (!isValidMessageId(baseMessageId)) {
+            return { stored: false, messageId: baseMessageId };
+        }
+
+        const timestamp = toInt(event.time);
+        const privateDirection = eventPrivateDirection(isGroup, event);
+        const privateDirectionName = eventPrivateDirectionName(isGroup, event);
+        const eventClientSequence = toInt(event.message_seq);
+        const previous = (await this.stmtFindMedia.get(baseMessageId)) as
+            MessageIdentityRow | undefined;
+
+        if (
+            previous !== undefined &&
+            !isEventHashCollision(
+                previous,
+                isGroup,
+                sessionId,
+                sequence,
+                privateDirection,
+                eventClientSequence,
+            )
+        ) {
+            const stored = await this.storeEventLocked(
+                baseMessageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+                options,
+            );
+            return { stored, messageId: baseMessageId };
+        }
+
+        const lookupKey: MessageIdLookupKey = {
+            isGroup,
+            sessionId,
+            sequence: !isGroup && eventName !== PRIVATE_NT_MESSAGE_EVENT ? 0 : sequence,
+            eventName,
+            clientSequence: isGroup
+                ? 0
+                : eventClientSequence > 0
+                  ? eventClientSequence
+                  : eventName !== PRIVATE_NT_MESSAGE_EVENT
+                    ? sequence
+                    : 0,
+            privateDirection: privateDirectionName,
+            timestamp,
+            baseMessageId,
+        };
+
+        if (privateDirection >= 0 && (lookupKey.clientSequence ?? 0) > 0) {
+            const clientSeq = lookupKey.clientSequence as number;
+
+            if (
+                await this.isPrivateMessageRecalled(
+                    sessionId,
+                    clientSeq,
+                    privateDirection === 1,
+                    timestamp,
+                )
+            ) {
+                const existingId = await this.findExistingMessageIdLocked(lookupKey);
+
+                if (existingId !== null) {
+                    await this.stmtDeleteMessage.run(existingId);
+                }
+
+                log.debug(
+                    'suppressed recalled private event: peer=%d clientSeq=%d self=%s messageId=%d',
+                    sessionId,
+                    clientSeq,
+                    String(privateDirection === 1),
+                    existingId ?? baseMessageId,
+                );
+                return { stored: false, messageId: existingId ?? baseMessageId };
+            }
+        }
+
+        const resolved = await this.resolveMessageIdLocked(lookupKey);
+        const targetId = resolved.messageId;
+
+        if (resolved.attempt > 0 && resolved.collidedWith && !resolved.exhausted) {
+            log.warn(
+                'message_hash collision resolved on storeEvent: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
+                resolved.baseId,
+                targetId,
+                resolved.attempt,
+                resolved.collidedWith.is_group,
+                resolved.collidedWith.session_id,
+                resolved.collidedWith.sequence,
+                resolved.collidedWith.client_sequence,
+                isGroup ? 1 : 0,
+                sessionId,
+                sequence,
+                eventClientSequence,
+            );
+        }
+
+        const eventToStore =
+            targetId === baseMessageId ? event : { ...event, message_id: targetId };
+        const stored = await this.storeEventLocked(
+            targetId,
+            isGroup,
+            sessionId,
+            sequence,
+            eventName,
+            eventToStore,
+            options,
+        );
+        return { stored, messageId: targetId };
     }
 
     /** Enrich a read record without changing its identity or restoring a removed row. */
@@ -726,12 +905,8 @@ export class MessageStore {
                 )) as PrivateIdentityCandidateRow[];
 
                 for (const row of rows) {
-                    if (!isValidMessageId(row.message_hash)) {
-                        continue;
-                    }
-
                     if (
-                        row.sequence_authoritative !== 1 &&
+                        !isValidMessageId(row.message_hash) ||
                         row.event_name !== PRIVATE_NT_MESSAGE_EVENT
                     ) {
                         continue;
@@ -751,6 +926,8 @@ export class MessageStore {
 
             // A live storeEvent-first row can temporarily hold clientSeq in `sequence`
             // with `client_sequence = 0` before storeMeta supplies ntMsgSeq.
+            // Never match against rows that already carry an authoritative NT sequence
+            // (`PRIVATE_NT_MESSAGE_EVENT`), lack valid timestamps, or disagree on direction.
             if (Number.isInteger(key.clientSequence) && (key.clientSequence as number) > 0) {
                 const rows = (await this.stmtFindPrivateBySequence.all(
                     key.sessionId,
@@ -758,22 +935,22 @@ export class MessageStore {
                 )) as PrivateIdentityCandidateRow[];
 
                 for (const row of rows) {
-                    if (!isValidMessageId(row.message_hash) || row.client_sequence !== 0) {
-                        continue;
-                    }
-
                     if (
-                        incomingDirection >= 0 &&
-                        row.private_direction >= 0 &&
-                        row.private_direction !== incomingDirection
+                        !isValidMessageId(row.message_hash) ||
+                        row.client_sequence !== 0 ||
+                        row.event_name === PRIVATE_NT_MESSAGE_EVENT
                     ) {
                         continue;
                     }
 
+                    if (incomingDirection >= 0 && row.private_direction !== incomingDirection) {
+                        continue;
+                    }
+
                     if (
-                        key.timestamp !== undefined &&
-                        key.timestamp > 0 &&
-                        row.timestamp > 0 &&
+                        key.timestamp === undefined ||
+                        key.timestamp <= 0 ||
+                        row.timestamp <= 0 ||
                         Math.abs(row.timestamp - key.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
                     ) {
                         continue;
@@ -882,8 +1059,19 @@ export class MessageStore {
             syntheticMeta.sequence === 0 &&
             syntheticMeta.clientSequence === 0
         ) {
+            const opaqueRandomDiffers = key.random !== undefined && existing.random !== key.random;
+            const opaqueZeroRandomTimeDiffers =
+                existing.random === 0 &&
+                (key.random ?? 0) === 0 &&
+                key.timestamp !== undefined &&
+                key.timestamp > 0 &&
+                existing.timestamp > 0 &&
+                existing.timestamp !== key.timestamp;
+
             if (
                 existing.event_name !== key.eventName ||
+                opaqueRandomDiffers ||
+                opaqueZeroRandomTimeDiffers ||
                 (key.timestamp !== undefined &&
                     key.timestamp > 0 &&
                     existing.timestamp > 0 &&
@@ -1151,11 +1339,11 @@ export class MessageStore {
     }
 
     /**
-     * Store one fetched history event.
+     * Store one fetched history event atomically with collision resolution.
      *
-     * Private history needs both metadata and the event body. Keep those writes
-     * in one transaction so a failed body write can never leave an authoritative
-     * sequence that makes a later login skip the missing message.
+     * Resolves 32-bit `message_hash` collisions inside the same `BEGIN IMMEDIATE`
+     * transaction as the write so async fetch/conversion windows cannot TOCTOU-overwrite
+     * an unrelated occupant, updating `event.message_id` when a probed slot is chosen.
      */
     async storeHistoryEvent(
         messageId: number,
@@ -1166,35 +1354,100 @@ export class MessageStore {
         event: JsonObject,
         options: StoreHistoryEventOptions = {},
     ): Promise<boolean> {
-        return this.db.serial(async () => {
+        const snapshot = snapshotMessageEvent(event);
+        const { meta, ...eventOptions } = options;
+        const metaCopy = meta ? { ...meta } : undefined;
+        const result = await this.db.serial(async () => {
             await this.initialization;
-            const { meta, ...eventOptions } = options;
-
-            if (!meta) {
-                return this.storeEvent(
-                    messageId,
-                    isGroup,
-                    sessionId,
-                    sequence,
-                    eventName,
-                    event,
-                    eventOptions,
-                );
-            }
-
             return this.runInImmediateTransaction(async () => {
-                await this.storeMeta(messageId, meta);
-                return this.storeEvent(
-                    messageId,
+                if (!metaCopy) {
+                    return this.storeEventResolvedLocked(
+                        messageId,
+                        isGroup,
+                        sessionId,
+                        sequence,
+                        eventName,
+                        snapshot,
+                        eventOptions,
+                    );
+                }
+
+                const privateDirection = encodePrivateDirection(metaCopy.privateDirection);
+
+                if (
+                    !metaCopy.isGroup &&
+                    privateDirection >= 0 &&
+                    metaCopy.clientSequence > 0 &&
+                    (await this.isPrivateMessageRecalled(
+                        metaCopy.targetId,
+                        metaCopy.clientSequence,
+                        privateDirection === 1,
+                        metaCopy.timestamp,
+                    ))
+                ) {
+                    const lookupKey: MessageIdLookupKey = {
+                        isGroup: metaCopy.isGroup,
+                        sessionId: metaCopy.targetId,
+                        sequence: metaCopy.sequence,
+                        eventName: metaCopy.eventName,
+                        clientSequence: metaCopy.clientSequence,
+                        privateDirection: metaCopy.privateDirection,
+                        random: metaCopy.random,
+                        timestamp: metaCopy.timestamp,
+                        baseMessageId: messageId,
+                    };
+                    const existingId = await this.findExistingMessageIdLocked(lookupKey);
+
+                    if (existingId !== null) {
+                        await this.stmtDeleteMessage.run(existingId);
+                    } else {
+                        const occupant = (await this.stmtFindIdentity.get(messageId)) as
+                            MessageFullIdentityRow | undefined;
+
+                        if (
+                            occupant !== undefined &&
+                            !(await this.isKeySlotCollisionLocked(
+                                messageId,
+                                occupant,
+                                lookupKey,
+                                privateDirection,
+                            ))
+                        ) {
+                            await this.stmtDeleteMessage.run(messageId);
+                        }
+                    }
+
+                    log.debug(
+                        'suppressed recalled private history event: peer=%d clientSeq=%d self=%s messageId=%d',
+                        metaCopy.targetId,
+                        metaCopy.clientSequence,
+                        String(privateDirection === 1),
+                        existingId ?? messageId,
+                    );
+                    return { stored: false, messageId: existingId ?? messageId };
+                }
+
+                const resolvedId = await this.storeMetaResolvedLocked(messageId, metaCopy);
+                const eventToStore =
+                    resolvedId === messageId ? snapshot : { ...snapshot, message_id: resolvedId };
+                const stored = await this.storeEventLocked(
+                    resolvedId,
                     isGroup,
                     sessionId,
                     sequence,
                     eventName,
-                    event,
+                    eventToStore,
                     eventOptions,
                 );
+                return { stored, messageId: resolvedId };
             });
         });
+
+        if (result.stored && result.messageId !== messageId) {
+            event.message_id = result.messageId;
+        }
+
+        return result.stored;
     }
 
     async findEvent(messageId: number): Promise<JsonObject | null> {
@@ -1687,6 +1940,7 @@ interface MessageIdentityRow {
     is_group: number;
     session_id: number;
     sequence: number;
+    event_name: string;
     client_sequence: number;
     private_direction: number;
     media_data: string | null;
@@ -1694,7 +1948,6 @@ interface MessageIdentityRow {
 
 interface MessageFullIdentityRow extends MessageIdentityRow {
     sequence_authoritative: number;
-    event_name: string;
     random: number;
     timestamp: number;
 }
@@ -1805,8 +2058,13 @@ function isMetaHashCollision(
 
         // If the existing row was created by `storeEvent()` before `storeMeta()`,
         // its `sequence` holds `clientSeq` and `client_sequence` is 0.
+        // Never match an existing `PRIVATE_NT_MESSAGE_EVENT` row (which already
+        // holds an authoritative NT sequence) or a directionless temp-session row
+        // against a directed friend NT message.
         if (
             existing.client_sequence === 0 &&
+            existing.event_name !== PRIVATE_NT_MESSAGE_EVENT &&
+            (incomingDirection < 0 || existing.private_direction === incomingDirection) &&
             meta.clientSequence > 0 &&
             existing.sequence === meta.clientSequence
         ) {
@@ -1919,6 +2177,23 @@ function eventPrivateDirection(isGroup: boolean, event: JsonObject): number {
     }
 
     return -1;
+}
+
+function eventPrivateDirectionName(
+    isGroup: boolean,
+    event: JsonObject,
+): MessageMeta['privateDirection'] {
+    const encoded = eventPrivateDirection(isGroup, event);
+
+    if (encoded === 0) {
+        return 'incoming';
+    }
+
+    if (encoded === 1) {
+        return 'outgoing';
+    }
+
+    return undefined;
 }
 
 interface PrivateReplyRow extends SqliteRow {

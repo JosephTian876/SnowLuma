@@ -763,6 +763,18 @@ export class OneBotInstance {
             return true;
         }
 
+        if (typeof this.messageStore.storeEventResolved === 'function') {
+            const { stored } = await this.messageStore.storeEventResolved(
+                messageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+            );
+            return stored;
+        }
+
         return this.messageStore.storeEvent(
             messageId,
             isGroup,

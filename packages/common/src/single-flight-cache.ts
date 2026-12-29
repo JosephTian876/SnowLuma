@@ -91,6 +91,29 @@ export class SingleFlightCache<K, V> {
         return task;
     }
 
+    /**
+     * Return a fresh cached value or an in-flight load for `key` without
+     * starting a new load or scheduling a cache entry/timer on a miss.
+     */
+    peek(key: K): V | Promise<V> | undefined {
+        if (this.disposed) {
+            return undefined;
+        }
+
+        const hit = this.fresh.get(key);
+
+        if (hit) {
+            if (this.now() - hit.at >= this.ttlMs) {
+                this.fresh.delete(key);
+                this.cancelExpiryIfEmpty();
+            } else {
+                return hit.value;
+            }
+        }
+
+        return this.inflight.get(key);
+    }
+
     /** Detach the entry and its pending load; existing callers still settle. */
     invalidate(key: K): void {
         this.fresh.delete(key);

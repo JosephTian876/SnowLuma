@@ -49,6 +49,8 @@ export interface ReadSessionTargets {
 export interface StoreEventOptions {
     /** False for locally reconstructed events whose sequence QQ never confirmed. */
     sequenceAuthoritative?: boolean;
+    /** Optional QQ message random used to distinguish same-second opaque (seq=0) entries. */
+    random?: number;
 }
 
 export interface StoreHistoryEventOptions extends StoreEventOptions {
@@ -423,8 +425,8 @@ export class MessageStore {
         const timestamp = toInt(event.time);
         const privateDirection = eventPrivateDirection(isGroup, event);
         const eventClientSequence = toInt(event.message_seq);
-        const previous = (await this.stmtFindMedia.get(messageId)) as
-            MessageIdentityRow | undefined;
+        const previous = (await this.stmtFindIdentity.get(messageId)) as
+            MessageFullIdentityRow | undefined;
         const isHashCollision =
             previous !== undefined &&
             isEventHashCollision(
@@ -432,8 +434,10 @@ export class MessageStore {
                 isGroup,
                 sessionId,
                 sequence,
+                eventName,
                 privateDirection,
                 eventClientSequence,
+                timestamp,
             );
 
         if (privateDirection >= 0) {
@@ -548,32 +552,6 @@ export class MessageStore {
         const privateDirection = eventPrivateDirection(isGroup, event);
         const privateDirectionName = eventPrivateDirectionName(isGroup, event);
         const eventClientSequence = toInt(event.message_seq);
-        const previous = (await this.stmtFindMedia.get(baseMessageId)) as
-            MessageIdentityRow | undefined;
-
-        if (
-            previous !== undefined &&
-            !isEventHashCollision(
-                previous,
-                isGroup,
-                sessionId,
-                sequence,
-                privateDirection,
-                eventClientSequence,
-            )
-        ) {
-            const stored = await this.storeEventLocked(
-                baseMessageId,
-                isGroup,
-                sessionId,
-                sequence,
-                eventName,
-                event,
-                options,
-            );
-            return { stored, messageId: baseMessageId };
-        }
-
         const lookupKey: MessageIdLookupKey = {
             isGroup,
             sessionId,
@@ -587,9 +565,33 @@ export class MessageStore {
                     ? sequence
                     : 0,
             privateDirection: privateDirectionName,
+            ...(options.random !== undefined ? { random: options.random } : {}),
             timestamp,
             baseMessageId,
         };
+        const occupant = (await this.stmtFindIdentity.get(baseMessageId)) as
+            MessageFullIdentityRow | undefined;
+
+        if (
+            occupant !== undefined &&
+            !(await this.isKeySlotCollisionLocked(
+                baseMessageId,
+                occupant,
+                lookupKey,
+                privateDirection,
+            ))
+        ) {
+            const stored = await this.storeEventLocked(
+                baseMessageId,
+                isGroup,
+                sessionId,
+                sequence,
+                eventName,
+                event,
+                options,
+            );
+            return { stored, messageId: baseMessageId };
+        }
 
         if (privateDirection >= 0 && (lookupKey.clientSequence ?? 0) > 0) {
             const clientSeq = lookupKey.clientSequence as number;
@@ -727,7 +729,9 @@ export class MessageStore {
         meta = { ...meta };
         return this.db.serial(async () => {
             await this.initialization;
-            return this.storeMetaResolvedLocked(baseMessageId, meta);
+            return this.runInImmediateTransaction(() =>
+                this.storeMetaResolvedLocked(baseMessageId, meta),
+            );
         });
     }
 
@@ -1036,7 +1040,20 @@ export class MessageStore {
                 return true;
             }
 
-            return key.random !== undefined && existing.random !== key.random;
+            if (key.random !== undefined && existing.random !== key.random) {
+                return true;
+            }
+
+            if (
+                key.timestamp !== undefined &&
+                key.timestamp > 0 &&
+                existing.timestamp > 0 &&
+                existing.timestamp !== key.timestamp
+            ) {
+                return true;
+            }
+
+            return false;
         }
 
         const syntheticMeta: MessageMeta = {
@@ -1195,8 +1212,8 @@ export class MessageStore {
             }
 
             const privateDirection = encodePrivateDirection(meta.privateDirection);
-            const existing = (await this.stmtFindMedia.get(messageId)) as
-                MessageIdentityRow | undefined;
+            const existing = (await this.stmtFindIdentity.get(messageId)) as
+                MessageFullIdentityRow | undefined;
             let isHashCollision =
                 existing !== undefined && isMetaHashCollision(existing, meta, privateDirection);
 
@@ -1971,19 +1988,87 @@ interface ResolveMessageIdResult {
 }
 
 function isPrivateEventSequenceMatch(
-    previous: Pick<MessageIdentityRow, 'sequence' | 'client_sequence'>,
+    previous: Pick<
+        MessageFullIdentityRow,
+        'sequence' | 'client_sequence' | 'event_name' | 'timestamp'
+    >,
     sequence: number,
+    eventName: string,
     eventClientSequence: number,
+    timestamp: number,
 ): boolean {
+    const prevIsNt = previous.event_name === PRIVATE_NT_MESSAGE_EVENT;
+    const incomingIsNt = eventName === PRIVATE_NT_MESSAGE_EVENT;
+
+    if (prevIsNt && !incomingIsNt) {
+        // Live friend/self-sent paths store `ntMsgSeq` in `messages.sequence` via
+        // `storeMeta()` while `cacheMessageEvent()` passes `clientSeq` with a non-NT eventName.
+        const incomingClientSeq = eventClientSequence > 0 ? eventClientSequence : sequence;
+
+        if (previous.client_sequence > 0 && incomingClientSeq > 0) {
+            if (incomingClientSeq !== previous.client_sequence) {
+                return false;
+            }
+
+            if (
+                previous.timestamp > 0 &&
+                timestamp > 0 &&
+                Math.abs(previous.timestamp - timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
+            ) {
+                return false;
+            }
+
+            return true;
+        }
+
+        // An authoritative NT row with client_sequence=0 cannot match a non-NT event
+        // (especially an unrelated sequence=0 or mismatched clientSeq event).
+        return false;
+    }
+
+    if (!prevIsNt && incomingIsNt) {
+        if (
+            previous.client_sequence === 0 &&
+            previous.sequence > 0 &&
+            eventClientSequence > 0 &&
+            previous.sequence === eventClientSequence
+        ) {
+            return !(
+                previous.timestamp > 0 &&
+                timestamp > 0 &&
+                Math.abs(previous.timestamp - timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
+            );
+        }
+
+        return false;
+    }
+
     if (previous.sequence > 0 && sequence > 0) {
         if (sequence === previous.sequence) {
             return true;
         }
 
-        // Live friend/self-sent paths store `ntMsgSeq` in `messages.sequence` via
-        // `storeMeta()` while `cacheMessageEvent()` passes `clientSeq` as `sequence`.
         if (previous.client_sequence > 0 && sequence === previous.client_sequence) {
             return true;
+        }
+
+        return false;
+    }
+
+    if (previous.sequence > 0 && sequence === 0) {
+        return (
+            previous.client_sequence > 0 &&
+            eventClientSequence > 0 &&
+            eventClientSequence === previous.client_sequence
+        );
+    }
+
+    if (previous.sequence === 0 && sequence > 0) {
+        if (previous.client_sequence > 0) {
+            return (
+                (eventClientSequence > 0 ? eventClientSequence : sequence) ===
+                previous.client_sequence
+            );
         }
 
         return false;
@@ -1994,28 +2079,45 @@ function isPrivateEventSequenceMatch(
             return eventClientSequence === previous.client_sequence;
         }
 
-        if (sequence > 0) {
-            return sequence === previous.client_sequence;
-        }
+        return false;
+    }
+
+    if (eventClientSequence > 0) {
+        return false;
+    }
+
+    // Both rows are opaque 0/0 private rows: require matching event_name and timestamp.
+    if (previous.event_name !== eventName) {
+        return false;
+    }
+
+    if (previous.timestamp > 0 && timestamp > 0 && previous.timestamp !== timestamp) {
+        return false;
     }
 
     return true;
 }
 
 function isEventHashCollision(
-    previous: MessageIdentityRow,
+    previous: MessageFullIdentityRow,
     isGroup: boolean,
     sessionId: number,
     sequence: number,
+    eventName: string,
     privateDirection: number,
     eventClientSequence: number,
+    timestamp: number,
 ): boolean {
     if (previous.is_group !== (isGroup ? 1 : 0) || previous.session_id !== sessionId) {
         return true;
     }
 
     if (isGroup) {
-        return previous.sequence > 0 && sequence > 0 && previous.sequence !== sequence;
+        if (previous.sequence > 0 || sequence > 0) {
+            return previous.sequence !== sequence;
+        }
+
+        return previous.timestamp > 0 && timestamp > 0 && previous.timestamp !== timestamp;
     }
 
     if (
@@ -2026,11 +2128,28 @@ function isEventHashCollision(
         return true;
     }
 
-    return !isPrivateEventSequenceMatch(previous, sequence, eventClientSequence);
+    if (
+        previous.private_direction < 0 !== privateDirection < 0 &&
+        !(
+            previous.sequence > 0 &&
+            previous.sequence === sequence &&
+            previous.event_name === eventName
+        )
+    ) {
+        return true;
+    }
+
+    return !isPrivateEventSequenceMatch(
+        previous,
+        sequence,
+        eventName,
+        eventClientSequence,
+        timestamp,
+    );
 }
 
 function isMetaHashCollision(
-    existing: MessageIdentityRow,
+    existing: MessageFullIdentityRow,
     meta: MessageMeta,
     incomingDirection: number,
 ): boolean {
@@ -2039,7 +2158,11 @@ function isMetaHashCollision(
     }
 
     if (meta.isGroup) {
-        return existing.sequence > 0 && meta.sequence > 0 && existing.sequence !== meta.sequence;
+        if (existing.sequence > 0 || meta.sequence > 0) {
+            return existing.sequence !== meta.sequence;
+        }
+
+        return false;
     }
 
     if (
@@ -2050,10 +2173,33 @@ function isMetaHashCollision(
         return true;
     }
 
+    // Never allow a directionless row (e.g. temp_message with private_direction=-1)
+    // to be clobbered by a directed friend message (or vice versa), except when
+    // both carry the exact same positive sequence in the same event namespace.
+    if (
+        existing.private_direction < 0 !== incomingDirection < 0 &&
+        !(
+            existing.sequence > 0 &&
+            existing.sequence === meta.sequence &&
+            existing.event_name === meta.eventName
+        )
+    ) {
+        return true;
+    }
+
+    const timestampsDrift =
+        existing.timestamp > 0 &&
+        meta.timestamp > 0 &&
+        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS;
+
     if (existing.sequence > 0 && meta.sequence > 0) {
-        // Conversation-wide NT sequence uniquely identifies a private message in a session.
+        // Conversation-wide NT sequence uniquely identifies a private message in a session,
+        // but must never cross-match against a non-NT sequence space.
         if (existing.sequence === meta.sequence) {
-            return false;
+            return (
+                (existing.event_name === PRIVATE_NT_MESSAGE_EVENT) !==
+                (meta.eventName === PRIVATE_NT_MESSAGE_EVENT)
+            );
         }
 
         // If the existing row was created by `storeEvent()` before `storeMeta()`,
@@ -2064,9 +2210,11 @@ function isMetaHashCollision(
         if (
             existing.client_sequence === 0 &&
             existing.event_name !== PRIVATE_NT_MESSAGE_EVENT &&
+            meta.eventName === PRIVATE_NT_MESSAGE_EVENT &&
             (incomingDirection < 0 || existing.private_direction === incomingDirection) &&
             meta.clientSequence > 0 &&
-            existing.sequence === meta.clientSequence
+            existing.sequence === meta.clientSequence &&
+            !timestampsDrift
         ) {
             return false;
         }
@@ -2074,32 +2222,58 @@ function isMetaHashCollision(
         return true;
     }
 
-    if (
-        existing.client_sequence > 0 &&
-        meta.clientSequence > 0 &&
-        existing.client_sequence !== meta.clientSequence
-    ) {
+    if (existing.sequence > 0 && meta.sequence === 0) {
+        if (existing.event_name === PRIVATE_NT_MESSAGE_EVENT) {
+            // Live `storeMeta(ntMsgSeq, clientSeq)` followed by `storeEventResolved(clientSeq)`
+            // matches only when `client_sequence` is present, equal, and within drift.
+            return !(
+                existing.client_sequence > 0 &&
+                meta.clientSequence > 0 &&
+                existing.client_sequence === meta.clientSequence &&
+                !timestampsDrift
+            );
+        }
+
+        return !(
+            existing.client_sequence === 0 &&
+            meta.clientSequence > 0 &&
+            existing.sequence === meta.clientSequence &&
+            existing.event_name === meta.eventName &&
+            !timestampsDrift
+        );
+    }
+
+    if (existing.sequence === 0 && meta.sequence > 0) {
+        if (existing.client_sequence <= 0) {
+            return true;
+        }
+
+        if (meta.clientSequence > 0 && existing.client_sequence !== meta.clientSequence) {
+            return true;
+        }
+
+        if (meta.clientSequence === 0 && existing.client_sequence !== meta.sequence) {
+            return true;
+        }
+
+        return timestampsDrift;
+    }
+
+    // Both rows have sequence === 0 (non-NT clientSequence or opaque 0/0 rows).
+    if (existing.client_sequence > 0 !== meta.clientSequence > 0) {
         return true;
     }
 
-    if (
-        existing.sequence > 0 &&
-        existing.client_sequence === 0 &&
-        meta.sequence === 0 &&
-        meta.clientSequence > 0 &&
-        existing.sequence !== meta.clientSequence
-    ) {
-        return true;
-    }
+    if (existing.client_sequence > 0 && meta.clientSequence > 0) {
+        if (existing.client_sequence !== meta.clientSequence) {
+            return true;
+        }
 
-    if (
-        existing.sequence === 0 &&
-        existing.client_sequence > 0 &&
-        meta.sequence > 0 &&
-        meta.clientSequence === 0 &&
-        existing.client_sequence !== meta.sequence
-    ) {
-        return true;
+        if (existing.event_name !== meta.eventName) {
+            return true;
+        }
+
+        return timestampsDrift;
     }
 
     return false;

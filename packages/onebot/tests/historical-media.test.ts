@@ -1995,6 +1995,146 @@ describe('durable historical media', () => {
             expect(await reopenedResolver(false, 40005, 52, PRIVATE_SENT_MESSAGE_EVENT)).toBe(
                 selfCollidingResolvedId,
             );
+
+            // 5. Repro 1: group seq>0 vs opaque seq=0 collision in storeEventResolved must probe
+            // without overwriting the sequenced group message.
+            const repro1Base = 123456;
+            await messages.storeMetaResolved(repro1Base, {
+                isGroup: true,
+                targetId: 100,
+                sequence: 85496,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 1,
+                timestamp: 1700000500,
+            });
+            await messages.storeEvent(repro1Base, true, 100, 85496, GROUP_MESSAGE_EVENT, {
+                time: 1700000500,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 100,
+                message_id: repro1Base,
+                message_seq: 85496,
+                message: groupOldImg,
+            });
+            const opaqueFileEv: JsonObject = {
+                time: 1700000505,
+                post_type: 'message_sent',
+                message_type: 'group',
+                group_id: 100,
+                message_id: repro1Base,
+                message_seq: 0,
+                message: [{ type: 'text', data: { text: 'oidb file send' } }],
+            };
+            const repro1Res = await messages.storeEventResolved(
+                repro1Base,
+                true,
+                100,
+                0,
+                GROUP_MESSAGE_EVENT,
+                opaqueFileEv,
+                { sequenceAuthoritative: false, random: 777 },
+            );
+            expect(repro1Res.stored).toBe(true);
+            expect(repro1Res.messageId).not.toBe(repro1Base);
+            expect(opaqueFileEv.message_id).toBe(repro1Res.messageId);
+            expect((await messages.findMeta(repro1Base))?.sequence).toBe(85496);
+            expect((await messages.findMedia(repro1Base))?.[0]?.md5Hex).toBe('ee'.repeat(16));
+
+            // 6. Repro 2: PRIVATE_NT_MESSAGE_EVENT(seq=500, clientSeq=0) vs unrelated non-NT seq=0
+            // in storeEventResolved must probe instead of clobbering M1.
+            const repro2Base = 234567;
+            await messages.storeMetaResolved(repro2Base, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 0,
+                privateDirection: 'incoming',
+                random: 2,
+                timestamp: 1700000600,
+            });
+            await messages.storeEvent(repro2Base, false, 20002, 500, PRIVATE_NT_MESSAGE_EVENT, {
+                time: 1700000600,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20002,
+                message_id: repro2Base,
+                message_seq: 0,
+                message: [{ type: 'text', data: { text: 'M1 original' } }],
+            });
+            const m2Clobber: JsonObject = {
+                time: 1700000610,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20002,
+                message_id: repro2Base,
+                message_seq: 999,
+                message: [{ type: 'text', data: { text: 'M2 unrelated' } }],
+            };
+            const repro2Res = await messages.storeEventResolved(
+                repro2Base,
+                false,
+                20002,
+                0,
+                PRIVATE_MESSAGE_EVENT,
+                m2Clobber,
+            );
+            expect(repro2Res.stored).toBe(true);
+            expect(repro2Res.messageId).not.toBe(repro2Base);
+            expect((await messages.findEvent(repro2Base))?.message).toEqual([
+                { type: 'text', data: { text: 'M1 original' } },
+            ]);
+
+            // 7. Repro 3: temp_message (private_direction=-1, clientSeq=500) must NOT be clobbered
+            // by a directed friend NT message sharing clientSeq=500, nor may a post-restart reused
+            // non-NT clientSeq (> 300s drift) clobber an older durable row.
+            const repro3Base = 345678;
+            await messages.storeMetaResolved(repro3Base, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 500,
+                random: 3,
+                timestamp: 1700000700,
+            });
+            const repro3FriendId = await messages.storeMetaResolved(repro3Base, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 9999,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 500,
+                privateDirection: 'incoming',
+                random: 4,
+                timestamp: 1700000710,
+            });
+            expect(repro3FriendId).not.toBe(repro3Base);
+            expect((await messages.findMeta(repro3Base))?.eventName).toBe(PRIVATE_MESSAGE_EVENT);
+            expect((await messages.findMeta(repro3FriendId))?.eventName).toBe(
+                PRIVATE_NT_MESSAGE_EVENT,
+            );
+
+            // Reused non-NT clientSequence after > 300s drift must also probe a new slot.
+            const driftId = await messages.storeMetaResolved(repro3Base, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 0,
+                sequenceAuthoritative: false,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 500,
+                random: 5,
+                timestamp: 1700001500,
+            });
+            expect(driftId).not.toBe(repro3Base);
+            expect((await messages.findMeta(repro3Base))?.timestamp).toBe(1700000700);
+            expect((await messages.findMeta(driftId))?.timestamp).toBe(1700001500);
         } finally {
             await media.close();
             await messages.close();

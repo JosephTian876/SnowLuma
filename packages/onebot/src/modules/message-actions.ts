@@ -907,12 +907,14 @@ async function finalizeSend(
         messageSequence: isGroup ? receipt.sequence : receipt.clientSequence,
         sequenceAuthoritative,
         eventName,
+        random: receipt.random,
         timestamp: receipt.timestamp,
         elements,
     });
+    const effectiveMessageId = toHistoryInt(echoEvent?.message_id) || messageId;
     return reportEcho && echoEvent && sequenceAuthoritative && receipt.timestamp > 0
-        ? { messageId, echoEvent }
-        : { messageId };
+        ? { messageId: effectiveMessageId, echoEvent }
+        : { messageId: effectiveMessageId };
 }
 
 async function cacheSelfSentMessage(
@@ -927,6 +929,7 @@ async function cacheSelfSentMessage(
         messageSequence: number;
         sequenceAuthoritative: boolean;
         eventName: string;
+        random: number;
         timestamp: number;
         elements: MessageElement[];
     },
@@ -939,6 +942,7 @@ async function cacheSelfSentMessage(
         messageSequence,
         sequenceAuthoritative,
         eventName,
+        random,
         timestamp,
         elements,
     } = options;
@@ -1014,7 +1018,7 @@ async function cacheSelfSentMessage(
                 sequence,
                 eventName,
                 event,
-                { sequenceAuthoritative },
+                { sequenceAuthoritative, random },
             );
         } else {
             await ref.messageStore.storeEvent(

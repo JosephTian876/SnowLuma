@@ -263,7 +263,13 @@ export class ContactsApi {
         }
 
         try {
-            const profile = await this.fetchUserProfile(uin);
+            // Reuse a warm/in-flight userProfileCache hit without creating a second
+            // expiry timer on a cold miss (friendProfiles owns the 5m friend TTL).
+            const cachedOrInFlight = this.userProfileCache.peek(uin);
+            const profile =
+                cachedOrInFlight !== undefined
+                    ? await cachedOrInFlight
+                    : await this.fetchUserProfileUncached(uin);
 
             return profile.profile ?? {};
         } catch (cause) {

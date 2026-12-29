@@ -1907,4 +1907,174 @@ describe('MessageStore collision probing and monotonic identity', () => {
             await messages.close();
         }
     });
+
+    it('detects mismatched event.message_seq collisions under non-NT positive sequences instead of erasing clientSequence', async () => {
+        const messages = new MessageStore(':memory:');
+        await messages.initialization;
+
+        try {
+            // Scenario A: meta-only temp_message (seq=500, clientSeq=7, dir=-1) must NOT be
+            // overwritten by a colliding friend or temp event carrying message_seq=500 (!== 7).
+            const tempSlot = 666661;
+            await messages.storeMeta(tempSlot, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 7,
+                random: 11,
+                timestamp: 1700007000,
+            });
+            const collidingFriendRes = await messages.storeEventResolved(
+                tempSlot,
+                false,
+                20002,
+                500,
+                PRIVATE_MESSAGE_EVENT,
+                {
+                    time: 1700007005,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 20002,
+                    message_id: tempSlot,
+                    message_seq: 500,
+                    message: [{ type: 'text', data: { text: 'colliding friend event' } }],
+                },
+            );
+            expect(collidingFriendRes.stored).toBe(true);
+            expect(collidingFriendRes.messageId).not.toBe(tempSlot);
+            expect(await messages.findMeta(tempSlot)).toMatchObject({
+                sequence: 500,
+                clientSequence: 7,
+                random: 11,
+            });
+            expect((await messages.findMeta(tempSlot))?.privateDirection).toBeUndefined();
+            expect(await messages.findEvent(tempSlot)).toBeNull();
+
+            // Scenario B: stored row with sequence===client_sequence===500 (has_data=1) must NOT
+            // be overwritten by a colliding event carrying message_seq=999.
+            const storedSlot = 666662;
+            await messages.storeMeta(storedSlot, {
+                isGroup: false,
+                targetId: 20002,
+                sequence: 500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_MESSAGE_EVENT,
+                clientSequence: 500,
+                privateDirection: 'incoming',
+                random: 12,
+                timestamp: 1700007100,
+            });
+            await messages.storeEvent(storedSlot, false, 20002, 500, PRIVATE_MESSAGE_EVENT, {
+                time: 1700007100,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20002,
+                message_id: storedSlot,
+                message_seq: 500,
+                message: [{ type: 'text', data: { text: 'original seq 500' } }],
+            });
+            const collidingSeq999Res = await messages.storeEventResolved(
+                storedSlot,
+                false,
+                20002,
+                500,
+                PRIVATE_MESSAGE_EVENT,
+                {
+                    time: 1700007105,
+                    post_type: 'message',
+                    message_type: 'private',
+                    sub_type: 'friend',
+                    user_id: 20002,
+                    message_id: storedSlot,
+                    message_seq: 999,
+                    message: [{ type: 'text', data: { text: 'colliding seq 999' } }],
+                },
+            );
+            expect(collidingSeq999Res.stored).toBe(true);
+            expect(collidingSeq999Res.messageId).not.toBe(storedSlot);
+            expect((await messages.findEvent(storedSlot))?.message).toEqual([
+                { type: 'text', data: { text: 'original seq 500' } },
+            ]);
+        } finally {
+            await messages.close();
+        }
+    });
+
+    it('monotonically preserves authoritative group sequence_authoritative and positive timestamps in stmtStoreEvent', async () => {
+        const messages = new MessageStore(':memory:');
+        await messages.initialization;
+
+        try {
+            // Group row seeded with authoritative metadata (e.g. essence/todo/ai-voice/live meta)
+            // followed by a fallback reply backfill with sequenceAuthoritative=false and time=0.
+            const groupSlot = hashMessageIdInt32(100, 77700, GROUP_MESSAGE_EVENT);
+            await messages.storeMetaResolved(groupSlot, {
+                isGroup: true,
+                targetId: 77700,
+                sequence: 100,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 888,
+                timestamp: 1700008100,
+            });
+            const fallbackRes = await messages.storeEventResolved(
+                groupSlot,
+                true,
+                77700,
+                100,
+                GROUP_MESSAGE_EVENT,
+                {
+                    time: 0,
+                    post_type: 'message',
+                    message_type: 'group',
+                    group_id: 77700,
+                    user_id: 10002,
+                    message_id: groupSlot,
+                    message_seq: 100,
+                    message: [{ type: 'text', data: { text: '[引用消息]' } }],
+                },
+                { sequenceAuthoritative: false },
+            );
+            expect(fallbackRes).toEqual({ stored: true, messageId: groupSlot });
+            expect(await messages.findMeta(groupSlot)).toMatchObject({
+                sequence: 100,
+                sequenceAuthoritative: true,
+                random: 888,
+                timestamp: 1700008100,
+            });
+            expect(await messages.resolveReplySequence(true, 77700, groupSlot)).toBe(100);
+
+            // Private row with positive timestamp must not have its timestamp cleared by a time=0 event.
+            const privSlot = hashMessageIdInt32(9500, 20019, PRIVATE_NT_MESSAGE_EVENT);
+            await messages.storeMetaResolved(privSlot, {
+                isGroup: false,
+                targetId: 20019,
+                sequence: 9500,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 550,
+                privateDirection: 'incoming',
+                random: 77,
+                timestamp: 1700008200,
+            });
+            await messages.storeEventResolved(privSlot, false, 20019, 550, PRIVATE_MESSAGE_EVENT, {
+                time: 0,
+                post_type: 'message',
+                message_type: 'private',
+                sub_type: 'friend',
+                user_id: 20019,
+                message_id: privSlot,
+                message_seq: 550,
+                message: [{ type: 'text', data: { text: 'zero time event' } }],
+            });
+            expect((await messages.findMeta(privSlot))?.timestamp).toBe(1700008200);
+        } finally {
+            await messages.close();
+        }
+    });
 });

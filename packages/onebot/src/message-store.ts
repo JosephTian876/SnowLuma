@@ -115,7 +115,14 @@ export class MessageStore {
            is_group = excluded.is_group,
            session_id = excluded.session_id,
            sequence = CASE WHEN excluded.is_group = 1 THEN excluded.sequence ELSE messages.sequence END,
-           sequence_authoritative = CASE WHEN excluded.is_group = 1 THEN excluded.sequence_authoritative ELSE messages.sequence_authoritative END,
+           sequence_authoritative = CASE
+             WHEN excluded.is_group = 1 THEN
+               CASE
+                 WHEN messages.sequence_authoritative = 1 AND messages.sequence > 0 THEN 1
+                 ELSE excluded.sequence_authoritative
+               END
+             ELSE messages.sequence_authoritative
+           END,
            event_name = CASE
              WHEN excluded.is_group = 1 THEN excluded.event_name
              ELSE messages.event_name
@@ -134,7 +141,10 @@ export class MessageStore {
              WHEN excluded.random != 0 THEN excluded.random
              ELSE messages.random
            END,
-           timestamp = excluded.timestamp,
+           timestamp = CASE
+             WHEN excluded.timestamp > 0 THEN excluded.timestamp
+             ELSE messages.timestamp
+           END,
            data = excluded.data,
            media_data = excluded.media_data,
            classification_version = CASE
@@ -238,7 +248,7 @@ export class MessageStore {
             );
 
             this.stmtFindMedia = this.db.prepare(
-                'SELECT is_group, session_id, sequence, event_name, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
+                'SELECT media_data FROM messages WHERE message_hash = ?',
             );
             this.stmtFindIdentity = this.db.prepare(
                 'SELECT is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, media_data, (data IS NOT NULL) AS has_data FROM messages WHERE message_hash = ?',
@@ -508,6 +518,7 @@ export class MessageStore {
                 previous,
                 lookupKey,
                 privateDirection,
+                { allowLegacySeqOnlyClientSeq: true },
             );
         }
 
@@ -1210,6 +1221,10 @@ export class MessageStore {
         existing: MessageFullIdentityRow,
         key: MessageIdLookupKey,
         incomingDirection: number,
+        options: {
+            allowReverseSelfKey?: boolean;
+            allowLegacySeqOnlyClientSeq?: boolean;
+        } = {},
     ): Promise<boolean> {
         if (key.isGroup) {
             return isGroupSlotCollision(existing, key);
@@ -1228,7 +1243,12 @@ export class MessageStore {
             random: key.random ?? 0,
             timestamp: key.timestamp ?? 0,
         };
-        let collided = isPrivateMetaHashCollision(existing, syntheticMeta, incomingDirection);
+        let collided = isPrivateMetaHashCollision(
+            existing,
+            syntheticMeta,
+            incomingDirection,
+            options.allowLegacySeqOnlyClientSeq === true,
+        );
 
         if (
             !collided &&
@@ -1278,6 +1298,7 @@ export class MessageStore {
                     syntheticMeta,
                     incomingDirection,
                     row?.data ?? null,
+                    options.allowReverseSelfKey === true,
                 )
             ) {
                 collided = false;
@@ -1420,6 +1441,7 @@ export class MessageStore {
                     existing,
                     lookupKey,
                     privateDirection,
+                    { allowReverseSelfKey: true },
                 ));
 
             if (

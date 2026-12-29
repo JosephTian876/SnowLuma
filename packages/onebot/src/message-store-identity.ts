@@ -202,9 +202,7 @@ export function buildEventLookupKey(input: EventLookupKeyInput): MessageIdLookup
               ? eventClientSequence > 0
                   ? eventClientSequence
                   : sequence
-              : preservesExistingNonNtPositiveSeq &&
-                  existing.client_sequence > 0 &&
-                  eventClientSequence === existing.client_sequence
+              : preservesExistingNonNtPositiveSeq && eventClientSequence > 0
                 ? eventClientSequence
                 : storedClientSeq,
         privateDirection: eventPrivateDirectionName(isGroup, event),
@@ -252,6 +250,7 @@ export function isPrivateMetaHashCollision(
     existing: MessageFullIdentityRow,
     meta: MessageMeta,
     incomingDirection: number,
+    allowLegacySeqOnlyClientSeq = false,
 ): boolean {
     if (existing.is_group !== 0 || existing.session_id !== meta.targetId) {
         return true;
@@ -276,14 +275,22 @@ export function isPrivateMetaHashCollision(
     // directed friend rows. Allow crossing only for:
     //  1) same conversation-wide NT sequence in PRIVATE_NT_MESSAGE_EVENT, or
     //  2) one-way direction enrichment (-1 -> 0/1) onto an authoritative meta-only
-    //     row (`has_data === 0`) with matching positive sequence and event namespace
-    //     within the quote drift window.
+    //     row (`has_data === 0`) with matching positive sequence, compatible
+    //     `client_sequence`, and event namespace within the quote drift window.
     if (existing.private_direction < 0 !== incomingDirection < 0) {
         const sameNtSeq =
             existingIsNt &&
             incomingIsNt &&
             existing.sequence > 0 &&
             existing.sequence === meta.sequence;
+        const legacySeqEchoMatch =
+            allowLegacySeqOnlyClientSeq &&
+            existing.client_sequence > 0 &&
+            meta.clientSequence === meta.sequence;
+        const clientSeqCompatible =
+            existing.client_sequence === 0 ||
+            meta.clientSequence === existing.client_sequence ||
+            legacySeqEchoMatch;
         const legacyMetaDirectionEnrichment =
             existing.private_direction < 0 &&
             incomingDirection >= 0 &&
@@ -293,6 +300,7 @@ export function isPrivateMetaHashCollision(
             existing.sequence > 0 &&
             existing.sequence === meta.sequence &&
             existing.event_name === meta.eventName &&
+            clientSeqCompatible &&
             !timestampsDrift;
 
         if (!sameNtSeq && !legacyMetaDirectionEnrichment) {
@@ -340,7 +348,19 @@ export function isPrivateMetaHashCollision(
         }
 
         if (existing.client_sequence > 0 && meta.clientSequence > 0) {
-            return existing.client_sequence !== meta.clientSequence;
+            if (existing.client_sequence === meta.clientSequence) {
+                return false;
+            }
+
+            return !(
+                allowLegacySeqOnlyClientSeq &&
+                existing.has_data === 0 &&
+                existing.sequence_authoritative === 1 &&
+                meta.sequenceAuthoritative !== false &&
+                existing.private_direction < 0 &&
+                incomingDirection >= 0 &&
+                meta.clientSequence === meta.sequence
+            );
         }
 
         if (existing.client_sequence === 0 && meta.clientSequence > 0) {
@@ -451,6 +471,7 @@ export function isLegacySelfKeyedOutgoingEquivalence(
     meta: MessageMeta,
     incomingDirection: number,
     existingData: string | null,
+    allowReverse = false,
 ): boolean {
     if (
         existing.is_group !== 0 ||
@@ -489,10 +510,14 @@ export function isLegacySelfKeyedOutgoingEquivalence(
             return false;
         }
 
-        // Converge strictly one-way from a legacy self-keyed outgoing row (`session_id = selfId`)
-        // to the canonical peer-keyed target (`meta.targetId = peerId`) so a legacy caller can
-        // never revert a canonical peer-keyed row back to `selfId`.
-        return existing.session_id === userId && meta.targetId === targetId;
+        // Collision-resolved writes converge strictly one-way from a legacy self-keyed row
+        // (`session_id = selfId`) to the canonical peer-keyed target (`meta.targetId = peerId`).
+        // Direct `storeMeta` preserves bidirectional compatibility (`allowReverse = true`) for
+        // callers updating an explicit self-keyed legacy record without wiping its body/media.
+        return (
+            (existing.session_id === userId && meta.targetId === targetId) ||
+            (allowReverse && existing.session_id === targetId && meta.targetId === userId)
+        );
     } catch {
         return false;
     }

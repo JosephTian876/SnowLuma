@@ -1503,7 +1503,7 @@ describe('durable historical media', () => {
             ]);
 
             // Group recall & quote resolution for Group B resolve to Group B's probed id,
-            // while Group A resolves to collidingBaseId 鈥?even after closing/reopening SQLite!
+            // while Group A resolves to collidingBaseId — even after closing/reopening SQLite!
             await messages.close();
             messages = new MessageStore(dbPath);
             await messages.initialization;

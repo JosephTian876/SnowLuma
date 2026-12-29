@@ -773,12 +773,12 @@ export class OneBotInstance {
         );
     }
 
-    private async cacheMessageMeta(messageId: number, meta: MessageMeta): Promise<void> {
+    private async cacheMessageMeta(messageId: number, meta: MessageMeta): Promise<number> {
         if (!Number.isInteger(messageId) || messageId === 0) {
-            return;
+            return 0;
         }
 
-        await this.messageStore.storeMeta(messageId, meta);
+        return this.messageStore.storeMetaResolved(messageId, meta);
     }
 
     private makeLifecycleEvent(subType: 'connect' | 'enable' | 'disable'): JsonObject {

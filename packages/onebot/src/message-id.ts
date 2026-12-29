@@ -29,3 +29,56 @@ export function hashMessageIdInt32(sequence: number, sessionId: number, eventNam
 
     return id;
 }
+
+/**
+ * Deterministic secondary 32-bit signed non-zero hash probe for resolving
+ * message_hash collisions without overwriting an existing unrelated message.
+ * Attempt 0 matches {@link hashMessageIdInt32}.
+ */
+export function hashMessageIdInt32Probe(
+    sequence: number,
+    sessionId: number,
+    eventName: string,
+    attempt: number,
+): number {
+    const step = Number.isFinite(attempt) ? Math.trunc(attempt) : 0;
+
+    if (step <= 0) {
+        return hashMessageIdInt32(sequence, sessionId, eventName);
+    }
+
+    const seq = Number.isFinite(sequence) ? Math.trunc(sequence) : 0;
+    const session = Number.isFinite(sessionId) ? Math.trunc(sessionId) : 0;
+    const key = `${seq}:${session}:${eventName}#${step}`;
+    const digest = createHash('sha1').update(key).digest();
+
+    let id = digest.readInt32BE(0);
+
+    if (id === 0) {
+        id = 1;
+    }
+
+    return id;
+}
+
+/**
+ * Deterministic 32-bit signed non-zero probe step from an opaque message id
+ * (e.g. OIDB-only sends without an authoritative sequence). Uses an odd Weyl
+ * stride coprime to 2^32 so consecutive attempts never cycle early.
+ */
+export function probeOpaqueMessageIdInt32(baseId: number, attempt: number): number {
+    const base = Number.isFinite(baseId) ? Math.trunc(baseId) | 0 : 0;
+    const step = Number.isFinite(attempt) ? Math.trunc(attempt) : 0;
+
+    if (step <= 0) {
+        return base === 0 ? 1 : base;
+    }
+
+    let next = (base + Math.imul(step, 0x9e3779b9 | 0)) | 0;
+
+    if (next === 0) {
+        next = 1;
+    }
+
+    return next;
+}

@@ -17,9 +17,29 @@ import {
     snapshotMessageEvent,
     type MessageMedia,
 } from './message-media';
+import {
+    PRIVATE_NT_MESSAGE_EVENT,
+    hashMessageIdInt32,
+    hashMessageIdInt32Probe,
+    probeOpaqueMessageIdInt32,
+} from './message-id';
 import { createMessageStoreIndexes, prepareMessageStoreSchema } from './message-store-migration';
 
 const log = createLogger('OneBot.MessageStore');
+const MAX_MESSAGE_ID_PROBE_ATTEMPTS = 64;
+
+export interface MessageIdLookupKey {
+    isGroup: boolean;
+    sessionId: number;
+    sequence: number;
+    eventName: string;
+    clientSequence?: number;
+    privateDirection?: MessageMeta['privateDirection'];
+    random?: number;
+    timestamp?: number;
+    /** Optional pre-hashed/opaque id (e.g. OIDB-only sends without an authoritative sequence). */
+    baseMessageId?: number;
+}
 
 export interface ReadSessionTargets {
     groupIds: number[];
@@ -47,6 +67,10 @@ export class MessageStore {
     private stmtReplaceMeta!: SqliteStatement;
     private stmtFindEvent!: SqliteStatement;
     private stmtFindMedia!: SqliteStatement;
+    private stmtFindIdentity!: SqliteStatement;
+    private stmtFindGroupBySequence!: SqliteStatement;
+    private stmtFindPrivateBySequence!: SqliteStatement;
+    private stmtFindPrivateByClientSequence!: SqliteStatement;
     private stmtUpdateMedia!: SqliteStatement;
     private stmtFindMeta!: SqliteStatement;
     private stmtResolveReplyGroup!: SqliteStatement;
@@ -162,6 +186,28 @@ export class MessageStore {
 
             this.stmtFindMedia = this.db.prepare(
                 'SELECT is_group, session_id, sequence, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
+            );
+            this.stmtFindIdentity = this.db.prepare(
+                'SELECT is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, media_data FROM messages WHERE message_hash = ?',
+            );
+            this.stmtFindGroupBySequence = this.db.prepare(
+                `SELECT message_hash
+                 FROM messages
+                 WHERE is_group = 1 AND session_id = ? AND sequence = ?
+                 ORDER BY sequence_authoritative DESC, (data IS NOT NULL) DESC
+                 LIMIT 1`,
+            );
+            this.stmtFindPrivateBySequence = this.db.prepare(
+                `SELECT message_hash, sequence, sequence_authoritative, event_name, client_sequence, private_direction, timestamp
+                 FROM messages
+                 WHERE is_group = 0 AND session_id = ? AND sequence = ?
+                 ORDER BY sequence_authoritative DESC, (data IS NOT NULL) DESC`,
+            );
+            this.stmtFindPrivateByClientSequence = this.db.prepare(
+                `SELECT message_hash, sequence, sequence_authoritative, event_name, client_sequence, private_direction, timestamp
+                 FROM messages
+                 WHERE is_group = 0 AND session_id = ? AND client_sequence = ?
+                 ORDER BY timestamp DESC, sequence DESC`,
             );
             this.stmtUpdateMedia = this.db.prepare(
                 `UPDATE messages SET data = ?, media_data = ?
@@ -476,6 +522,479 @@ export class MessageStore {
                 { media_data: string | null } | undefined;
             return row?.media_data != null ? parseMessageMedia(row.media_data) : null;
         });
+    }
+
+    /**
+     * Resolve a collision-free 32-bit OneBot message id for a logical message
+     * identity. Reuses an already stored row's id when present; otherwise starts
+     * at the canonical hash and probes deterministically past occupied slots so
+     * distinct messages from other groups/chats never overwrite each other.
+     */
+    async resolveMessageId(key: MessageIdLookupKey): Promise<number> {
+        const snapshot: MessageIdLookupKey = { ...key };
+        return this.db.serial(async () => {
+            await this.initialization;
+            return (await this.resolveMessageIdLocked(snapshot)).messageId;
+        });
+    }
+
+    /**
+     * Store message metadata at a collision-free 32-bit message id derived from
+     * `baseMessageId` and `meta`. Existing rows belonging to other chats or
+     * sequences are preserved untouched while the incoming message settles on a
+     * deterministic probed id.
+     */
+    async storeMetaResolved(baseMessageId: number, meta: MessageMeta): Promise<number> {
+        meta = { ...meta };
+        return this.db.serial(async () => {
+            await this.initialization;
+            return this.storeMetaResolvedLocked(baseMessageId, meta);
+        });
+    }
+
+    /** Atomically store a batch of metadata entries with collision-free ids. */
+    async storeMetasResolved(
+        entries: ReadonlyArray<{ messageId: number; meta: MessageMeta }>,
+    ): Promise<number[]> {
+        entries = structuredClone(entries);
+        return this.db.serial(async () => {
+            await this.initialization;
+
+            if (entries.length === 0) {
+                return [];
+            }
+
+            return this.runInImmediateTransaction(async () => {
+                const resolvedIds: number[] = [];
+
+                for (const { messageId, meta } of entries) {
+                    resolvedIds.push(await this.storeMetaResolvedLocked(messageId, meta));
+                }
+
+                return resolvedIds;
+            });
+        });
+    }
+
+    private async storeMetaResolvedLocked(
+        baseMessageId: number,
+        meta: MessageMeta,
+    ): Promise<number> {
+        if (!isValidMessageId(baseMessageId)) {
+            return baseMessageId;
+        }
+
+        const privateDirection = encodePrivateDirection(meta.privateDirection);
+        const lookupKey: MessageIdLookupKey = {
+            isGroup: meta.isGroup,
+            sessionId: meta.targetId,
+            sequence: meta.sequence,
+            eventName: meta.eventName,
+            clientSequence: meta.clientSequence,
+            privateDirection: meta.privateDirection,
+            random: meta.random,
+            timestamp: meta.timestamp,
+            baseMessageId,
+        };
+
+        if (
+            !meta.isGroup &&
+            privateDirection >= 0 &&
+            meta.clientSequence > 0 &&
+            (await this.isPrivateMessageRecalled(
+                meta.targetId,
+                meta.clientSequence,
+                privateDirection === 1,
+                meta.timestamp,
+            ))
+        ) {
+            const existingId = await this.findExistingMessageIdLocked(lookupKey);
+
+            if (existingId !== null) {
+                await this.stmtDeleteMessage.run(existingId);
+            } else {
+                const occupant = (await this.stmtFindIdentity.get(baseMessageId)) as
+                    MessageFullIdentityRow | undefined;
+
+                if (
+                    occupant !== undefined &&
+                    !(await this.isKeySlotCollisionLocked(
+                        baseMessageId,
+                        occupant,
+                        lookupKey,
+                        privateDirection,
+                    ))
+                ) {
+                    await this.stmtDeleteMessage.run(baseMessageId);
+                }
+            }
+
+            log.debug(
+                'suppressed recalled private meta: peer=%d clientSeq=%d self=%s messageId=%d',
+                meta.targetId,
+                meta.clientSequence,
+                String(privateDirection === 1),
+                existingId ?? baseMessageId,
+            );
+            return existingId ?? baseMessageId;
+        }
+
+        const resolved = await this.resolveMessageIdLocked(lookupKey);
+
+        if (resolved.exhausted && resolved.collidedWith) {
+            log.warn(
+                'message_hash collision probe exhausted on storeMeta: messageId=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); clearing stale event and media',
+                resolved.messageId,
+                resolved.collidedWith.is_group,
+                resolved.collidedWith.session_id,
+                resolved.collidedWith.sequence,
+                resolved.collidedWith.client_sequence,
+                meta.isGroup ? 1 : 0,
+                meta.targetId,
+                meta.sequence,
+                meta.clientSequence,
+            );
+            await this.stmtReplaceMeta.run(
+                resolved.messageId,
+                meta.isGroup ? 1 : 0,
+                meta.targetId,
+                meta.sequence,
+                meta.sequenceAuthoritative === false ? 0 : 1,
+                meta.eventName,
+                meta.clientSequence,
+                privateDirection,
+                meta.random,
+                meta.timestamp,
+            );
+            return resolved.messageId;
+        }
+
+        if (resolved.attempt > 0 && resolved.collidedWith) {
+            log.warn(
+                'message_hash collision resolved on storeMeta: baseId=%d resolvedId=%d attempt=%d prev=(group=%d session=%d seq=%d clientSeq=%d) next=(group=%d session=%d seq=%d clientSeq=%d); preserving existing row',
+                resolved.baseId,
+                resolved.messageId,
+                resolved.attempt,
+                resolved.collidedWith.is_group,
+                resolved.collidedWith.session_id,
+                resolved.collidedWith.sequence,
+                resolved.collidedWith.client_sequence,
+                meta.isGroup ? 1 : 0,
+                meta.targetId,
+                meta.sequence,
+                meta.clientSequence,
+            );
+        }
+
+        await this.stmtStoreMeta.run(
+            resolved.messageId,
+            meta.isGroup ? 1 : 0,
+            meta.targetId,
+            meta.sequence,
+            meta.sequenceAuthoritative === false ? 0 : 1,
+            meta.eventName,
+            meta.clientSequence,
+            privateDirection,
+            meta.random,
+            meta.timestamp,
+        );
+        return resolved.messageId;
+    }
+
+    private async findExistingMessageIdLocked(key: MessageIdLookupKey): Promise<number | null> {
+        if (!Number.isInteger(key.sessionId) || key.sessionId <= 0) {
+            return null;
+        }
+
+        if (key.isGroup) {
+            if (!Number.isInteger(key.sequence) || key.sequence <= 0) {
+                return null;
+            }
+
+            const row = (await this.stmtFindGroupBySequence.get(key.sessionId, key.sequence)) as
+                { message_hash: number } | undefined;
+            return row && isValidMessageId(row.message_hash) ? row.message_hash : null;
+        }
+
+        const incomingDirection = encodePrivateDirection(key.privateDirection);
+
+        if (key.eventName === PRIVATE_NT_MESSAGE_EVENT) {
+            if (Number.isInteger(key.sequence) && key.sequence > 0) {
+                const rows = (await this.stmtFindPrivateBySequence.all(
+                    key.sessionId,
+                    key.sequence,
+                )) as PrivateIdentityCandidateRow[];
+
+                for (const row of rows) {
+                    if (!isValidMessageId(row.message_hash)) {
+                        continue;
+                    }
+
+                    if (
+                        row.sequence_authoritative !== 1 &&
+                        row.event_name !== PRIVATE_NT_MESSAGE_EVENT
+                    ) {
+                        continue;
+                    }
+
+                    if (
+                        incomingDirection >= 0 &&
+                        row.private_direction >= 0 &&
+                        row.private_direction !== incomingDirection
+                    ) {
+                        continue;
+                    }
+
+                    return row.message_hash;
+                }
+            }
+
+            // A live storeEvent-first row can temporarily hold clientSeq in `sequence`
+            // with `client_sequence = 0` before storeMeta supplies ntMsgSeq.
+            if (Number.isInteger(key.clientSequence) && (key.clientSequence as number) > 0) {
+                const rows = (await this.stmtFindPrivateBySequence.all(
+                    key.sessionId,
+                    key.clientSequence,
+                )) as PrivateIdentityCandidateRow[];
+
+                for (const row of rows) {
+                    if (!isValidMessageId(row.message_hash) || row.client_sequence !== 0) {
+                        continue;
+                    }
+
+                    if (
+                        incomingDirection >= 0 &&
+                        row.private_direction >= 0 &&
+                        row.private_direction !== incomingDirection
+                    ) {
+                        continue;
+                    }
+
+                    if (
+                        key.timestamp !== undefined &&
+                        key.timestamp > 0 &&
+                        row.timestamp > 0 &&
+                        Math.abs(row.timestamp - key.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
+                    ) {
+                        continue;
+                    }
+
+                    return row.message_hash;
+                }
+            }
+
+            return null;
+        }
+
+        const lookupClientSeq =
+            Number.isInteger(key.clientSequence) && (key.clientSequence as number) > 0
+                ? (key.clientSequence as number)
+                : Number.isInteger(key.sequence) && key.sequence > 0
+                  ? key.sequence
+                  : 0;
+
+        if (lookupClientSeq <= 0) {
+            return null;
+        }
+
+        const byClientSeq = (await this.stmtFindPrivateByClientSequence.all(
+            key.sessionId,
+            lookupClientSeq,
+        )) as PrivateIdentityCandidateRow[];
+        const bySeq = (await this.stmtFindPrivateBySequence.all(
+            key.sessionId,
+            lookupClientSeq,
+        )) as PrivateIdentityCandidateRow[];
+
+        for (const row of [...byClientSeq, ...bySeq]) {
+            if (!isValidMessageId(row.message_hash)) {
+                continue;
+            }
+
+            if (row.event_name !== key.eventName) {
+                continue;
+            }
+
+            if (
+                incomingDirection >= 0 &&
+                row.private_direction >= 0 &&
+                row.private_direction !== incomingDirection
+            ) {
+                continue;
+            }
+
+            if (
+                key.timestamp !== undefined &&
+                key.timestamp > 0 &&
+                row.timestamp > 0 &&
+                Math.abs(row.timestamp - key.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
+            ) {
+                continue;
+            }
+
+            return row.message_hash;
+        }
+
+        return null;
+    }
+
+    private async isKeySlotCollisionLocked(
+        candidateId: number,
+        existing: MessageFullIdentityRow,
+        key: MessageIdLookupKey,
+        incomingDirection: number,
+    ): Promise<boolean> {
+        if (key.isGroup) {
+            if (existing.is_group !== 1 || existing.session_id !== key.sessionId) {
+                return true;
+            }
+
+            if (key.sequence > 0) {
+                return existing.sequence !== key.sequence;
+            }
+
+            // Opaque sequence=0 group entries (e.g. OIDB-only file sends) never
+            // share a slot with a sequenced message or a differently seeded entry.
+            if (existing.sequence > 0) {
+                return true;
+            }
+
+            return key.random !== undefined && existing.random !== key.random;
+        }
+
+        const syntheticMeta: MessageMeta = {
+            isGroup: false,
+            targetId: key.sessionId,
+            sequence: key.sequence,
+            sequenceAuthoritative: key.eventName === PRIVATE_NT_MESSAGE_EVENT && key.sequence > 0,
+            eventName: key.eventName,
+            clientSequence: key.clientSequence ?? 0,
+            ...(key.privateDirection ? { privateDirection: key.privateDirection } : {}),
+            random: key.random ?? 0,
+            timestamp: key.timestamp ?? 0,
+        };
+        let collided = isMetaHashCollision(existing, syntheticMeta, incomingDirection);
+
+        if (
+            !collided &&
+            existing.sequence === 0 &&
+            existing.client_sequence === 0 &&
+            syntheticMeta.sequence === 0 &&
+            syntheticMeta.clientSequence === 0
+        ) {
+            if (
+                existing.event_name !== key.eventName ||
+                (key.timestamp !== undefined &&
+                    key.timestamp > 0 &&
+                    existing.timestamp > 0 &&
+                    Math.abs(existing.timestamp - key.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS)
+            ) {
+                collided = true;
+            }
+        }
+
+        if (
+            collided &&
+            existing.is_group === 0 &&
+            existing.private_direction === 1 &&
+            incomingDirection === 1 &&
+            existing.session_id !== syntheticMeta.targetId &&
+            existing.sequence === syntheticMeta.sequence &&
+            existing.client_sequence === syntheticMeta.clientSequence &&
+            (existing.sequence > 0 || existing.client_sequence > 0)
+        ) {
+            const row = (await this.stmtFindEvent.get(candidateId)) as { data: string } | undefined;
+
+            if (
+                isLegacySelfKeyedOutgoingEquivalence(
+                    existing,
+                    syntheticMeta,
+                    incomingDirection,
+                    row?.data ?? null,
+                )
+            ) {
+                collided = false;
+            }
+        }
+
+        return collided;
+    }
+
+    private async resolveMessageIdLocked(key: MessageIdLookupKey): Promise<ResolveMessageIdResult> {
+        const keySeq = key.isGroup
+            ? key.sequence
+            : key.eventName === PRIVATE_NT_MESSAGE_EVENT
+              ? key.sequence
+              : key.clientSequence && key.clientSequence > 0
+                ? key.clientSequence
+                : key.sequence;
+        const canonicalBase = hashMessageIdInt32(keySeq, key.sessionId, key.eventName);
+        const baseId =
+            key.baseMessageId !== undefined && isValidMessageId(key.baseMessageId)
+                ? key.baseMessageId
+                : canonicalBase;
+
+        if (!Number.isInteger(key.sessionId) || key.sessionId <= 0) {
+            return { messageId: baseId, baseId, attempt: 0, exhausted: false };
+        }
+
+        const existingId = await this.findExistingMessageIdLocked(key);
+
+        if (existingId !== null) {
+            return { messageId: existingId, baseId, attempt: 0, exhausted: false };
+        }
+
+        const incomingDirection = encodePrivateDirection(key.privateDirection);
+        const useKeyProbe = Number.isInteger(keySeq) && keySeq > 0 && baseId === canonicalBase;
+        let firstCollidedWith: MessageFullIdentityRow | undefined;
+
+        for (let attempt = 0; attempt <= MAX_MESSAGE_ID_PROBE_ATTEMPTS; attempt++) {
+            const candidate =
+                attempt === 0
+                    ? baseId
+                    : useKeyProbe
+                      ? hashMessageIdInt32Probe(keySeq, key.sessionId, key.eventName, attempt)
+                      : probeOpaqueMessageIdInt32(baseId, attempt);
+            const occupant = (await this.stmtFindIdentity.get(candidate)) as
+                MessageFullIdentityRow | undefined;
+
+            if (occupant === undefined) {
+                return {
+                    messageId: candidate,
+                    baseId,
+                    attempt,
+                    collidedWith: firstCollidedWith,
+                    exhausted: false,
+                };
+            }
+
+            const collided = await this.isKeySlotCollisionLocked(
+                candidate,
+                occupant,
+                key,
+                incomingDirection,
+            );
+
+            if (!collided) {
+                return {
+                    messageId: candidate,
+                    baseId,
+                    attempt,
+                    collidedWith: firstCollidedWith,
+                    exhausted: false,
+                };
+            }
+
+            firstCollidedWith ??= occupant;
+        }
+
+        return {
+            messageId: baseId,
+            baseId,
+            attempt: MAX_MESSAGE_ID_PROBE_ATTEMPTS,
+            collidedWith: firstCollidedWith,
+            exhausted: true,
+        };
     }
 
     async storeMeta(messageId: number, meta: MessageMeta): Promise<void> {
@@ -1171,6 +1690,31 @@ interface MessageIdentityRow {
     client_sequence: number;
     private_direction: number;
     media_data: string | null;
+}
+
+interface MessageFullIdentityRow extends MessageIdentityRow {
+    sequence_authoritative: number;
+    event_name: string;
+    random: number;
+    timestamp: number;
+}
+
+interface PrivateIdentityCandidateRow extends SqliteRow {
+    message_hash: number;
+    sequence: number;
+    sequence_authoritative: number;
+    event_name: string;
+    client_sequence: number;
+    private_direction: number;
+    timestamp: number;
+}
+
+interface ResolveMessageIdResult {
+    messageId: number;
+    baseId: number;
+    attempt: number;
+    collidedWith?: MessageFullIdentityRow;
+    exhausted: boolean;
 }
 
 function isPrivateEventSequenceMatch(

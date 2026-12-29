@@ -60,7 +60,7 @@ export interface OneBotInstanceContext {
     config: OneBotConfig;
     musicSignUrl?: string;
     getUptimeMs(): number;
-    cacheMessageMeta(messageId: number, meta: MessageMeta): void | Promise<void>;
+    cacheMessageMeta(messageId: number, meta: MessageMeta): number | void | Promise<number | void>;
     dispatchEvent(
         event: JsonObject,
         source?: 'bridge' | 'send',
@@ -80,7 +80,11 @@ export function buildApiContext(ref: OneBotInstanceContext): ApiActionContext {
         getMessage: (messageId) => readMessageWithImageRepair(ref, messageId),
         refreshMessageMedia: (messageId, event) => refreshMessageMedia(ref, messageId, event),
         getMessageMeta: async (messageId) => await messageStore.findMeta(messageId),
-        cacheMessageMetas: async (entries) => await messageStore.storeMetas(entries),
+        cacheMessageMetas: async (entries) =>
+            typeof messageStore.storeMetasResolved === 'function'
+                ? await messageStore.storeMetasResolved(entries)
+                : await messageStore.storeMetas(entries),
+        resolveMessageId: (key) => messageStore.resolveMessageId(key),
         listReadSessions: async () =>
             await messageStore.listReadSessions(
                 bridge.identity.groups.map((group) => group.groupId),

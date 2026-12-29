@@ -652,7 +652,14 @@ async function backfillGroupReply(
     const targetId =
         Number.isInteger(resolvedId) && resolvedId !== 0
             ? (resolvedId as number)
-            : hashMessageIdInt32(reply.replySeq, session, GROUP_MESSAGE_EVENT);
+            : typeof ref.messageStore.resolveMessageId === 'function'
+              ? await ref.messageStore.resolveMessageId({
+                    isGroup: true,
+                    sessionId: session,
+                    sequence: reply.replySeq,
+                    eventName: GROUP_MESSAGE_EVENT,
+                })
+              : hashMessageIdInt32(reply.replySeq, session, GROUP_MESSAGE_EVENT);
 
     if (await ref.messageStore.findEvent(targetId)) {
         return targetId;
@@ -845,12 +852,12 @@ async function finalizeSend(
     // OneBot id. OIDB-only sends (notably group files) have no QQ sequence: keep
     // their opaque local id separate instead of feeding a file hash into protocol
     // operations as if it were a server sequence (#254).
-    const messageId = sequenceAuthoritative
+    const baseMessageId = sequenceAuthoritative
         ? hashMessageIdInt32(receipt.sequence, targetId, eventName)
         : Number.isInteger(opaqueMessageId) && opaqueMessageId !== 0
           ? opaqueMessageId
           : hashMessageIdInt32(isGroup ? 0 : receipt.clientSequence, targetId, eventName);
-    await ref.cacheMessageMeta(messageId, {
+    const storedId = await ref.cacheMessageMeta(baseMessageId, {
         isGroup,
         targetId,
         sequence: receipt.sequence,
@@ -861,6 +868,10 @@ async function finalizeSend(
         random: receipt.random,
         timestamp: receipt.timestamp,
     });
+    const messageId =
+        typeof storedId === 'number' && Number.isInteger(storedId) && storedId !== 0
+            ? storedId
+            : baseMessageId;
     const echoEvent = await cacheSelfSentMessage(ref, {
         isGroup,
         sessionId: targetId,

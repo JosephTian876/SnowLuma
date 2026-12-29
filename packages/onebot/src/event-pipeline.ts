@@ -218,7 +218,13 @@ async function convertAndDispatch(
         return;
     }
 
-    if (messageIdOverride !== undefined && event.kind === 'friend_recall') {
+    if (
+        messageIdOverride !== undefined &&
+        (event.kind === 'friend_recall' ||
+            event.kind === 'group_message' ||
+            event.kind === 'friend_message' ||
+            event.kind === 'temp_message')
+    ) {
         converted.message_id = messageIdOverride;
     }
 
@@ -267,9 +273,9 @@ function traceEventTerminal(
 async function cacheGroupMessageMeta(
     ctx: OneBotInstanceContext,
     event: Extract<QQEventVariant, { kind: 'group_message' }>,
-): Promise<void> {
-    const messageId = hashMessageIdInt32(event.msgSeq, event.groupId, GROUP_MESSAGE_EVENT);
-    await ctx.cacheMessageMeta(messageId, {
+): Promise<number | undefined> {
+    const baseId = hashMessageIdInt32(event.msgSeq, event.groupId, GROUP_MESSAGE_EVENT);
+    const storedId = await ctx.cacheMessageMeta(baseId, {
         isGroup: true,
         targetId: event.groupId,
         sequence: event.msgSeq,
@@ -279,6 +285,12 @@ async function cacheGroupMessageMeta(
         random: event.msgId,
         timestamp: event.time,
     });
+    return typeof storedId === 'number' &&
+        Number.isInteger(storedId) &&
+        storedId !== 0 &&
+        storedId !== baseId
+        ? storedId
+        : undefined;
 }
 
 async function cachePrivateMessageMeta(
@@ -291,18 +303,18 @@ async function cachePrivateMessageMeta(
     random: number,
     sequenceAuthoritative: boolean,
     privateDirection: MessageMeta['privateDirection'],
-): Promise<void> {
+): Promise<number | undefined> {
     const isFriendMessage = privateDirection !== undefined;
     const hasNtSequence = isFriendMessage && sequenceAuthoritative && serverSequence > 0;
     const eventName = isFriendMessage
         ? privateMessageEventName(privateDirection === 'outgoing', hasNtSequence)
         : PRIVATE_MESSAGE_EVENT;
-    const messageId = hashMessageIdInt32(
+    const baseId = hashMessageIdInt32(
         hasNtSequence ? serverSequence : messageSequence,
         sessionId,
         eventName,
     );
-    await ctx.cacheMessageMeta(messageId, {
+    const storedId = await ctx.cacheMessageMeta(baseId, {
         isGroup: false,
         targetId: sessionId,
         sequence: serverSequence,
@@ -313,6 +325,12 @@ async function cachePrivateMessageMeta(
         random,
         timestamp,
     });
+    return typeof storedId === 'number' &&
+        Number.isInteger(storedId) &&
+        storedId !== 0 &&
+        storedId !== baseId
+        ? storedId
+        : undefined;
 }
 
 async function isFriendMessageRecalled(
@@ -376,8 +394,8 @@ async function handleGroupMessage(
     event: Extract<QQEventVariant, { kind: 'group_message' }>,
     state: EventTraceState,
 ): Promise<void> {
-    await cacheGroupMessageMeta(ctx, event);
-    return convertAndDispatch(ctx, log, event, state);
+    const remappedMessageId = await cacheGroupMessageMeta(ctx, event);
+    return convertAndDispatch(ctx, log, event, state, remappedMessageId);
 }
 
 async function handleFriendMessage(
@@ -386,7 +404,7 @@ async function handleFriendMessage(
     event: Extract<QQEventVariant, { kind: 'friend_message' }>,
     state: EventTraceState,
 ): Promise<void> {
-    await cachePrivateMessageMeta(
+    const remappedMessageId = await cachePrivateMessageMeta(
         ctx,
         event.peerUin ?? event.senderUin,
         event.msgSeq,
@@ -397,7 +415,7 @@ async function handleFriendMessage(
         event.sequenceAuthoritative !== false,
         event.senderUin === ctx.selfId ? 'outgoing' : 'incoming',
     );
-    return convertAndDispatch(ctx, log, event, state);
+    return convertAndDispatch(ctx, log, event, state, remappedMessageId);
 }
 
 async function handleTempMessage(
@@ -406,7 +424,7 @@ async function handleTempMessage(
     event: Extract<QQEventVariant, { kind: 'temp_message' }>,
     state: EventTraceState,
 ): Promise<void> {
-    await cachePrivateMessageMeta(
+    const remappedMessageId = await cachePrivateMessageMeta(
         ctx,
         event.senderUin,
         event.msgSeq,
@@ -418,7 +436,7 @@ async function handleTempMessage(
         undefined,
     );
     ctx.tempSessions.record(event.senderUin, event.groupId);
-    return convertAndDispatch(ctx, log, event, state);
+    return convertAndDispatch(ctx, log, event, state, remappedMessageId);
 }
 
 async function handleFriendRecall(

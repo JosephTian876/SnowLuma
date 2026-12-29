@@ -4,12 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { subscribeLogs, type LogEntry } from '@snowluma/common/logger';
-import type { MessageElement } from '@snowluma/protocol/events';
+import { BridgeEventBus } from '@snowluma/protocol/event-bus';
+import type { GroupMessage, MessageElement } from '@snowluma/protocol/events';
 import {
     convertEvent,
     elementsToOneBotSegments,
     type ConverterContext,
 } from '../src/event-converter';
+import { registerEventPipeline } from '../src/event-pipeline';
 import { MediaIndexer } from '../src/media-indexer';
 import { MediaStore, MEDIA_DATA_MAX_CHARS } from '../src/media-store';
 import { migrateLegacyMedia } from '../src/media-store-migration';
@@ -18,10 +20,18 @@ import {
     PRIVATE_MESSAGE_EVENT,
     PRIVATE_NT_MESSAGE_EVENT,
     PRIVATE_SENT_MESSAGE_EVENT,
+    hashMessageIdInt32,
 } from '../src/message-id';
+import { createMessageIdResolver } from '../src/message-id-resolver';
 import { MessageStore } from '../src/message-store';
 import type { OneBotInstanceContext } from '../src/instance-context';
-import { forwardSingleMessage, sendGroupForwardMessage } from '../src/modules/message-actions';
+import {
+    backfillReplyTarget,
+    forwardSingleMessage,
+    sendGroupForwardMessage,
+} from '../src/modules/message-actions';
+import { TempSessionStore } from '../src/temp-session-store';
+import type { JsonObject } from '../src/types';
 
 const directories: string[] = [];
 afterEach(() => {
@@ -1346,5 +1356,248 @@ describe('durable historical media', () => {
         expect((await complete.size()).images).toBe(205);
         expect((await complete.findImage('entry-204'))?.md5Hex).toBe(image.md5Hex);
         await complete.close();
+    });
+
+    it('preserves old group media metadata across 32-bit message_hash collisions via probed slots', async () => {
+        const { dbPath } = location();
+        let messages = new MessageStore(dbPath);
+        await messages.initialization;
+        const media = new MediaStore(dbPath);
+        await media.initialization;
+        const logs: LogEntry[] = [];
+        const unsubscribe = subscribeLogs((entry) => logs.push(entry));
+
+        try {
+            // Seed Group A (123, seq=85496) with an image at the exact base hash
+            // that Group B (456, seq=99) will compute.
+            const collidingBaseId = hashMessageIdInt32(99, 456, GROUP_MESSAGE_EVENT);
+            const groupAImg = await elementsToOneBotSegments(
+                converter(media),
+                [{ type: 'image', ...image, fileId: 'kazusa-old.png', md5Hex: 'aa'.repeat(16) }],
+                true,
+                123,
+            );
+            await messages.storeMeta(collidingBaseId, {
+                isGroup: true,
+                targetId: 123,
+                sequence: 85496,
+                sequenceAuthoritative: true,
+                eventName: GROUP_MESSAGE_EVENT,
+                clientSequence: 0,
+                random: 11,
+                timestamp: 1700000100,
+            });
+            await messages.storeEvent(collidingBaseId, true, 123, 85496, GROUP_MESSAGE_EVENT, {
+                time: 1700000100,
+                post_type: 'message',
+                message_type: 'group',
+                group_id: 123,
+                user_id: 9001,
+                message_id: collidingBaseId,
+                message_seq: 85496,
+                message: groupAImg,
+            });
+
+            // Now run Group B (456, seq=99) through the real event pipeline wired
+            // with storeMetaResolved + createMessageIdResolver + storeEvent.
+            const bus = new BridgeEventBus();
+            const dispatched: JsonObject[] = [];
+            const convCtx: ConverterContext = {
+                ...converter(media),
+                messageIdResolver: createMessageIdResolver(messages),
+            };
+            const pipelineCtx = {
+                uin: '10001',
+                selfId: 10001,
+                bridge: { events: bus } as never,
+                messageStore: messages,
+                mediaStore: media,
+                reactionStore: {} as never,
+                tempSessions: new TempSessionStore(),
+                converterCtx: convCtx,
+                config: {
+                    networks: { httpServers: [], httpClients: [], wsServers: [], wsClients: [] },
+                } as never,
+                getUptimeMs: () => 0,
+                cacheMessageMeta: (id: number, meta: Parameters<MessageStore['storeMeta']>[1]) =>
+                    messages.storeMetaResolved(id, meta),
+                dispatchEvent: async (event: JsonObject) => {
+                    const id = Number(event.message_id);
+
+                    if (event.post_type === 'message' && Number.isInteger(id) && id !== 0) {
+                        await messages.storeEvent(
+                            id,
+                            true,
+                            Number(event.group_id),
+                            Number(event.message_seq),
+                            GROUP_MESSAGE_EVENT,
+                            event,
+                        );
+                    }
+
+                    dispatched.push(event);
+                },
+            } satisfies OneBotInstanceContext;
+            const handle = registerEventPipeline(pipelineCtx);
+
+            try {
+                const groupBEvent: GroupMessage = {
+                    kind: 'group_message',
+                    groupName: 'Game Group',
+                    time: 1700000200,
+                    selfUin: 10001,
+                    groupId: 456,
+                    senderUin: 9002,
+                    senderNick: 'player',
+                    senderCard: '',
+                    senderRole: 'member',
+                    msgSeq: 99,
+                    msgId: 22,
+                    elements: [
+                        {
+                            type: 'image',
+                            ...image,
+                            sessionId: 456,
+                            fileId: 'game-new.png',
+                            md5Hex: 'cc'.repeat(16),
+                        },
+                    ],
+                };
+                await bus.emit(groupBEvent);
+                handle.stop();
+                await handle.drain();
+            } finally {
+                handle.stop();
+            }
+
+            expect(dispatched).toHaveLength(1);
+            const groupBId = Number(dispatched[0]!.message_id);
+            expect(groupBId).not.toBe(0);
+            expect(groupBId).not.toBe(collidingBaseId);
+            expect(groupBId).toBeGreaterThanOrEqual(-2147483648);
+            expect(groupBId).toBeLessThanOrEqual(2147483647);
+
+            // Group A's old message and media metadata at collidingBaseId must survive 100% intact!
+            expect(await messages.findMeta(collidingBaseId)).toMatchObject({
+                isGroup: true,
+                targetId: 123,
+                sequence: 85496,
+            });
+            expect((await messages.findEvent(collidingBaseId))?.group_id).toBe(123);
+            expect((await messages.findMedia(collidingBaseId))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+
+            // Group B's message and media metadata live cleanly at its probed id!
+            expect(await messages.findMeta(groupBId)).toMatchObject({
+                isGroup: true,
+                targetId: 456,
+                sequence: 99,
+            });
+            expect((await messages.findEvent(groupBId))?.group_id).toBe(456);
+            expect((await messages.findMedia(groupBId))?.[0]?.md5Hex).toBe('cc'.repeat(16));
+
+            // Forwarding Group A still delivers Group A's original image metadata.
+            const { ref, sendGroup } = context(messages, media);
+            await forwardSingleMessage(ref, collidingBaseId, { groupId: 999 });
+            expect(sendGroup).toHaveBeenCalledWith(999, [
+                expect.objectContaining({ type: 'image', md5Hex: 'aa'.repeat(16) }),
+            ]);
+
+            // Group recall & quote resolution for Group B resolve to Group B's probed id,
+            // while Group A resolves to collidingBaseId — even after closing/reopening SQLite!
+            await messages.close();
+            messages = new MessageStore(dbPath);
+            await messages.initialization;
+            const reopenedConvCtx: ConverterContext = {
+                ...converter(media),
+                messageIdResolver: createMessageIdResolver(messages),
+            };
+
+            const recallB = await convertEvent(reopenedConvCtx, {
+                kind: 'group_recall',
+                time: 1700000300,
+                selfUin: 10001,
+                groupId: 456,
+                operatorUin: 9002,
+                authorUin: 9002,
+                msgSeq: 99,
+            });
+            expect(recallB?.message_id).toBe(groupBId);
+
+            const quoteA = await backfillReplyTarget(
+                {
+                    selfId: 10001,
+                    converterCtx: reopenedConvCtx,
+                    messageStore: messages,
+                    bridge: {
+                        apis: { message: { getGroupMessageBySeq: vi.fn() } },
+                        resolveUserUid: vi.fn(),
+                    } as never,
+                },
+                {
+                    kind: 'group_message',
+                    groupName: 'Kazusa',
+                    time: 1700000310,
+                    selfUin: 10001,
+                    groupId: 123,
+                    senderUin: 9003,
+                    senderNick: 'fan',
+                    senderCard: '',
+                    senderRole: 'member',
+                    msgSeq: 85500,
+                    msgId: 33,
+                    elements: [{ type: 'reply', replySeq: 85496 }],
+                },
+            );
+            expect((quoteA as GroupMessage).elements[0]).toMatchObject({
+                type: 'reply',
+                replyMessageId: collidingBaseId,
+            });
+
+            // Batch storeMetasResolved and recalled private messages also preserve occupants.
+            const batchIds = await messages.storeMetasResolved([
+                {
+                    messageId: collidingBaseId,
+                    meta: {
+                        isGroup: true,
+                        targetId: 789,
+                        sequence: 55,
+                        sequenceAuthoritative: true,
+                        eventName: GROUP_MESSAGE_EVENT,
+                        clientSequence: 0,
+                        random: 44,
+                        timestamp: 1700000400,
+                    },
+                },
+            ]);
+            expect(batchIds).toHaveLength(1);
+            expect(batchIds[0]).not.toBe(collidingBaseId);
+            expect(batchIds[0]).not.toBe(groupBId);
+            expect((await messages.findMedia(collidingBaseId))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+
+            await messages.recordPrivateRecall(222, 500, false, 1700000500);
+            await messages.storeMetaResolved(collidingBaseId, {
+                isGroup: false,
+                targetId: 222,
+                sequence: 2000,
+                sequenceAuthoritative: true,
+                eventName: PRIVATE_NT_MESSAGE_EVENT,
+                clientSequence: 500,
+                privateDirection: 'incoming',
+                random: 55,
+                timestamp: 1700000450,
+            });
+            expect((await messages.findMedia(collidingBaseId))?.[0]?.md5Hex).toBe('aa'.repeat(16));
+            expect(
+                logs.some(
+                    (entry) =>
+                        entry.level === 'warn' &&
+                        entry.message.includes('message_hash collision resolved on storeMeta'),
+                ),
+            ).toBe(true);
+        } finally {
+            unsubscribe();
+            await media.close();
+            await messages.close();
+        }
     });
 });

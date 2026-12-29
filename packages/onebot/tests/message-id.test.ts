@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { hashMessageIdInt32, GROUP_MESSAGE_EVENT, PRIVATE_MESSAGE_EVENT } from '../src/message-id';
+import {
+    hashMessageIdInt32,
+    hashMessageIdInt32Probe,
+    probeOpaqueMessageIdInt32,
+    GROUP_MESSAGE_EVENT,
+    PRIVATE_MESSAGE_EVENT,
+} from '../src/message-id';
 
 describe('hashMessageIdInt32', () => {
     it('returns consistent hash for same inputs', () => {
@@ -49,5 +55,36 @@ describe('hashMessageIdInt32', () => {
         expect(typeof id2).toBe('number');
         // Both should map to sequence=0
         expect(id1).toBe(id2);
+    });
+
+    it('produces deterministic, non-zero 32-bit secondary probes distinct from attempt 0', () => {
+        const base = hashMessageIdInt32(85496, 123456, GROUP_MESSAGE_EVENT);
+        expect(hashMessageIdInt32Probe(85496, 123456, GROUP_MESSAGE_EVENT, 0)).toBe(base);
+        const p1 = hashMessageIdInt32Probe(85496, 123456, GROUP_MESSAGE_EVENT, 1);
+        const p2 = hashMessageIdInt32Probe(85496, 123456, GROUP_MESSAGE_EVENT, 2);
+        expect(p1).toBe(hashMessageIdInt32Probe(85496, 123456, GROUP_MESSAGE_EVENT, 1));
+        expect(new Set([base, p1, p2]).size).toBe(3);
+
+        for (const id of [p1, p2]) {
+            expect(id).not.toBe(0);
+            expect(id).toBeGreaterThanOrEqual(-2147483648);
+            expect(id).toBeLessThanOrEqual(2147483647);
+        }
+    });
+
+    it('probes opaque int32 ids deterministically without yielding zero', () => {
+        expect(probeOpaqueMessageIdInt32(42, 0)).toBe(42);
+        expect(probeOpaqueMessageIdInt32(0, 0)).toBe(1);
+        const seen = new Set<number>([42]);
+
+        for (let attempt = 1; attempt <= 16; attempt++) {
+            const id = probeOpaqueMessageIdInt32(42, attempt);
+            expect(id).not.toBe(0);
+            expect(id).toBeGreaterThanOrEqual(-2147483648);
+            expect(id).toBeLessThanOrEqual(2147483647);
+            seen.add(id);
+        }
+
+        expect(seen.size).toBe(17);
     });
 });

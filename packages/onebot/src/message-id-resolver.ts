@@ -9,7 +9,8 @@ import {
 } from './message-id';
 
 export function createMessageIdResolver(
-    store: Pick<MessageStore, 'resolvePrivateReplyMessageId'>,
+    store: Pick<MessageStore, 'resolvePrivateReplyMessageId'> &
+        Partial<Pick<MessageStore, 'resolveMessageId'>>,
 ): MessageIdResolver {
     return async (
         isGroup,
@@ -43,12 +44,20 @@ export function createMessageIdResolver(
             return storedId ?? 0;
         }
 
-        return hashMessageIdInt32(
-            sequence,
-            sessionId,
+        const effectiveEventName =
             resolvedEventName === PRIVATE_SENT_MESSAGE_EVENT
                 ? PRIVATE_NT_MESSAGE_EVENT
-                : resolvedEventName,
-        );
+                : resolvedEventName;
+
+        if (store.resolveMessageId) {
+            return store.resolveMessageId({
+                isGroup,
+                sessionId,
+                sequence,
+                eventName: effectiveEventName,
+            });
+        }
+
+        return hashMessageIdInt32(sequence, sessionId, effectiveEventName);
     };
 }

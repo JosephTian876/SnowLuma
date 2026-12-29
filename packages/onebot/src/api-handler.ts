@@ -10,7 +10,7 @@ import {
 } from './actions';
 import type { GroupSystemMessageQuery } from './modules/contact-actions';
 import type { ForwardPreviewMeta } from './modules/message-actions';
-import type { ReadSessionTargets } from './message-store';
+import type { MessageIdLookupKey, ReadSessionTargets } from './message-store';
 import type { JsonObject, JsonValue, MessageMeta } from './types';
 import { RETCODE, failedResponse, okResponse } from './types';
 import {
@@ -60,7 +60,8 @@ export interface ApiActionContext {
     getMessageMeta: (messageId: number) => MessageMeta | null | Promise<MessageMeta | null>;
     cacheMessageMetas: (
         entries: ReadonlyArray<{ messageId: number; meta: MessageMeta }>,
-    ) => void | Promise<void>;
+    ) => number[] | void | Promise<number[] | void>;
+    resolveMessageId?: (key: MessageIdLookupKey) => Promise<number>;
     listReadSessions: () => ReadSessionTargets | Promise<ReadSessionTargets>;
     sendPrivateMessage: (
         userId: number,

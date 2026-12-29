@@ -783,14 +783,25 @@ export const actions = [
                     .filter((message): message is GroupEssenceMessage => message !== null)
                     .map((message) => projectEssenceMessage(message, p.group_id));
 
-                await ctx.cacheMessageMetas(
+                const resolvedIds = await ctx.cacheMessageMetas(
                     projections.map(({ messageId, meta }) => ({
                         messageId,
                         meta,
                     })),
                 );
 
-                return okResponse(projections.map(({ result }) => result));
+                return okResponse(
+                    projections.map(({ result }, index) => {
+                        const resolvedId = Array.isArray(resolvedIds)
+                            ? resolvedIds[index]
+                            : undefined;
+                        return typeof resolvedId === 'number' &&
+                            Number.isInteger(resolvedId) &&
+                            resolvedId !== 0
+                            ? { ...result, message_id: resolvedId }
+                            : result;
+                    }),
+                );
             } catch (e) {
                 return failedResponse(RETCODE.ACTION_FAILED, `获取精华消息失败: ${e}`);
             }
@@ -3905,8 +3916,17 @@ export const actions = [
                 p.text,
                 p.chat_type,
             );
+            const messageId =
+                'resolveMessageId' in ctx && typeof ctx.resolveMessageId === 'function'
+                    ? await ctx.resolveMessageId({
+                          isGroup: true,
+                          sessionId: p.group_id,
+                          sequence: receipt.sequence,
+                          eventName: GROUP_MESSAGE_EVENT,
+                      })
+                    : hashMessageIdInt32(receipt.sequence, p.group_id, GROUP_MESSAGE_EVENT);
             return okResponse({
-                message_id: hashMessageIdInt32(receipt.sequence, p.group_id, GROUP_MESSAGE_EVENT),
+                message_id: messageId,
             });
         },
     }),
@@ -5007,7 +5027,7 @@ export const actions = [
                 return { todo, messageId, meta };
             });
 
-            await ctx.cacheMessageMetas(
+            const resolvedIds = await ctx.cacheMessageMetas(
                 projections.map(({ messageId, meta }) => ({
                     messageId,
                     meta,
@@ -5015,10 +5035,17 @@ export const actions = [
             );
 
             return okResponse(
-                await mapWithConcurrency(projections, 8, async ({ todo, messageId }) => {
-                    const cached = (await ctx.getMessage(messageId))?.message;
+                await mapWithConcurrency(projections, 8, async ({ todo, messageId }, index) => {
+                    const resolvedId = Array.isArray(resolvedIds) ? resolvedIds[index] : undefined;
+                    const effectiveId =
+                        typeof resolvedId === 'number' &&
+                        Number.isInteger(resolvedId) &&
+                        resolvedId !== 0
+                            ? resolvedId
+                            : messageId;
+                    const cached = (await ctx.getMessage(effectiveId))?.message;
                     return {
-                        message_id: messageId,
+                        message_id: effectiveId,
                         message_seq: todo.sequence,
                         message_random: todo.random,
                         message: Array.isArray(cached) ? cached : null,

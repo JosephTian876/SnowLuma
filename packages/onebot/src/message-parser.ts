@@ -666,6 +666,39 @@ function segmentPayload(seg: MessageSegment): Record<string, unknown> {
     return { ...topLevel, ...nested };
 }
 
+/**
+ * Deduplicate mention UID lookups per unique target UIN within one message parse
+ * so repeated `@target` segments in a single message resolve each target at most once.
+ */
+function withPerMessageMentionDedup(
+    options?: ParseMessageOptions,
+): ParseMessageOptions | undefined {
+    if (!options?.resolveMentionUid) {
+        return options;
+    }
+
+    const resolveMentionUid = options.resolveMentionUid;
+    const mentionUidCache = new Map<number, Promise<string | null>>();
+
+    return {
+        ...options,
+        resolveMentionUid: (targetUin: number) => {
+            const cached = mentionUidCache.get(targetUin);
+
+            if (cached) {
+                return cached;
+            }
+
+            const pending = Promise.resolve(resolveMentionUid(targetUin)).catch((error) => {
+                mentionUidCache.delete(targetUin);
+                throw error;
+            });
+            mentionUidCache.set(targetUin, pending);
+            return pending;
+        },
+    };
+}
+
 // --- Public API ---
 
 export async function parseMessage(
@@ -673,6 +706,8 @@ export async function parseMessage(
     autoEscape: boolean,
     options?: ParseMessageOptions,
 ): Promise<MessageElement[]> {
+    const effectiveOptions = withPerMessageMentionDedup(options);
+
     if (typeof message === 'string') {
         if (message.length === 0) {
             throw invalidMessageShape('message must not be empty');
@@ -682,7 +717,7 @@ export async function parseMessage(
             return [validatedOutboundElement({ type: 'text', text: message })];
         }
 
-        const elements = await parseFromCQString(message, options);
+        const elements = await parseFromCQString(message, effectiveOptions);
 
         if (elements.length === 0) {
             throw invalidMessageShape('message must contain at least one sendable segment');
@@ -718,7 +753,7 @@ export async function parseMessage(
                 continue;
             }
 
-            const elem = await segmentToElement(seg.type, data, options);
+            const elem = await segmentToElement(seg.type, data, effectiveOptions);
 
             if (elem) {
                 elements.push(elem);
@@ -738,7 +773,7 @@ export async function parseMessage(
 
         if (typeof seg.type === 'string' && seg.type.trim()) {
             const data = segmentPayload(seg);
-            const elem = await segmentToElement(seg.type, data, options);
+            const elem = await segmentToElement(seg.type, data, effectiveOptions);
 
             if (elem) {
                 return [elem];

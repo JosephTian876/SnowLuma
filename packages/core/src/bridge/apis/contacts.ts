@@ -120,6 +120,8 @@ function groupRequestMetadata(
 }
 
 const MEMBER_LIST_TTL_MS = 60_000;
+const USER_PROFILE_TTL_MS = 5_000;
+const QIDIAN_CORP_INFO_TTL_MS = 5_000;
 const FRIEND_PROFILE_TTL_MS = 5 * 60_000;
 const FRIEND_PROFILE_CONCURRENCY = 4;
 
@@ -143,6 +145,28 @@ export class ContactsApi {
             ttlMs: MEMBER_LIST_TTL_MS,
             load: (groupId) => this.fetchGroupMemberListUncached(groupId),
         });
+    /**
+     * Short-window TTL + single-flight caches for per-user profile lookups.
+     * Coalesces concurrent bursts (e.g. a single message repeating `@target`
+     * triggering 6+ simultaneous `get_group_member_info` / `get_stranger_info`
+     * RPCs within 1ms) onto one OIDB round trip while preserving near-live
+     * profile freshness.
+     */
+    private readonly userProfileCache: SingleFlightCache<number, UserProfileInfo> =
+        createSingleFlightCache({
+            ttlMs: USER_PROFILE_TTL_MS,
+            load: (uin) => this.fetchUserProfileUncached(uin),
+        });
+    private readonly userProfileByUidCache: SingleFlightCache<string, UserProfileInfo> =
+        createSingleFlightCache({
+            ttlMs: USER_PROFILE_TTL_MS,
+            load: (uid) => this.fetchUserProfileByUidUncached(uid),
+        });
+    private readonly qidianCorpInfoCache: SingleFlightCache<number, QidianCorpInfo | null> =
+        createSingleFlightCache({
+            ttlMs: QIDIAN_CORP_INFO_TTL_MS,
+            load: (uin) => fetchQidianCorpInfoWire(this.ctx, uin),
+        });
     private robotUinRangesPromise_: Promise<RobotUinRangeSnapshot> | null = null;
     readonly groupInvites = new GroupInviteTracker();
     private friendRosterGeneration = 0;
@@ -160,6 +184,9 @@ export class ContactsApi {
     dispose(): void {
         // Late roster responses must not start new profile loads after shutdown.
         this.memberListCache.dispose();
+        this.userProfileCache.dispose();
+        this.userProfileByUidCache.dispose();
+        this.qidianCorpInfoCache.dispose();
         this.friendProfiles.dispose();
     }
 
@@ -233,7 +260,7 @@ export class ContactsApi {
         }
 
         try {
-            const profile = await this.fetchUserProfile(uin);
+            const profile = await this.fetchUserProfileUncached(uin);
 
             return profile.profile ?? {};
         } catch (cause) {
@@ -527,7 +554,13 @@ export class ContactsApi {
         return members;
     }
 
-    async fetchUserProfile(uin: number): Promise<UserProfileInfo> {
+    fetchUserProfile(uin: number, options: { force?: boolean } = {}): Promise<UserProfileInfo> {
+        return this.userProfileCache
+            .get(uin, { force: options.force })
+            .then((info) => structuredClone(info));
+    }
+
+    private async fetchUserProfileUncached(uin: number): Promise<UserProfileInfo> {
         const info = await FetchUserProfile.invoke(this.ctx, { uin });
         this.ctx.identity.rememberUserProfile(info);
         return info;
@@ -537,7 +570,16 @@ export class ContactsApi {
      *  whose UIN we don't have yet — typically the requester on a
      *  group join request push. Mirrors Lagrange's `FetchUserInfoEvent
      *  .Create(targetUid)` path. */
-    async fetchUserProfileByUid(uid: string): Promise<UserProfileInfo> {
+    fetchUserProfileByUid(
+        uid: string,
+        options: { force?: boolean } = {},
+    ): Promise<UserProfileInfo> {
+        return this.userProfileByUidCache
+            .get(uid, { force: options.force })
+            .then((info) => structuredClone(info));
+    }
+
+    private async fetchUserProfileByUidUncached(uid: string): Promise<UserProfileInfo> {
         const info = await FetchUserProfileByUid.invoke(this.ctx, { uid });
 
         if (info.uin > 0) {
@@ -549,8 +591,13 @@ export class ContactsApi {
 
     /** 企点企业资料卡（#404 后续 PR）。仅在判断命中的是企点账号后再调用。
      *  best-effort：非企点账号或拉取失败返回 null，不影响上层资料读取。 */
-    async fetchQidianCorpInfo(uin: number): Promise<QidianCorpInfo | null> {
-        return fetchQidianCorpInfoWire(this.ctx, uin);
+    fetchQidianCorpInfo(
+        uin: number,
+        options: { force?: boolean } = {},
+    ): Promise<QidianCorpInfo | null> {
+        return this.qidianCorpInfoCache
+            .get(uin, { force: options.force })
+            .then((corp) => (corp ? structuredClone(corp) : null));
     }
 
     async fetchGroupRequests(

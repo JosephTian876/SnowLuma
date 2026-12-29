@@ -19,7 +19,79 @@ import type { JsonObject } from '../types';
 import { formatFriend, formatPublicProfile } from './contact-profile';
 
 const REQUESTER_PROFILE_CONCURRENCY = 4;
+const STRANGER_INFO_BURST_TTL_MS = 5_000;
+const STRANGER_INFO_BURST_CACHE_MAX = 256;
 const log = createLogger('OneBot.Contacts');
+
+interface ContactActionDedupState {
+    inFlightGroupMember: Map<string, Promise<JsonObject | null>>;
+    inFlightStranger: Map<number, Promise<JsonObject | null>>;
+    strangerBurstCache: Map<number, { info: JsonObject; expiresAt: number }>;
+}
+
+const contactActionDedupByBridge = new WeakMap<BridgeInterface, ContactActionDedupState>();
+
+function getContactActionDedup(bridge: BridgeInterface): ContactActionDedupState {
+    let state = contactActionDedupByBridge.get(bridge);
+
+    if (!state) {
+        state = {
+            inFlightGroupMember: new Map(),
+            inFlightStranger: new Map(),
+            strangerBurstCache: new Map(),
+        };
+        contactActionDedupByBridge.set(bridge, state);
+    }
+
+    return state;
+}
+
+function readStrangerBurstCache(state: ContactActionDedupState, userId: number): JsonObject | null {
+    const hit = state.strangerBurstCache.get(userId);
+
+    if (!hit) {
+        return null;
+    }
+
+    if (hit.expiresAt <= Date.now()) {
+        state.strangerBurstCache.delete(userId);
+        return null;
+    }
+
+    return structuredClone(hit.info);
+}
+
+function writeStrangerBurstCache(
+    state: ContactActionDedupState,
+    userId: number,
+    info: JsonObject,
+): void {
+    const now = Date.now();
+    state.strangerBurstCache.delete(userId);
+
+    if (state.strangerBurstCache.size >= STRANGER_INFO_BURST_CACHE_MAX) {
+        for (const [cachedKey, entry] of state.strangerBurstCache) {
+            if (entry.expiresAt <= now) {
+                state.strangerBurstCache.delete(cachedKey);
+            }
+        }
+
+        while (state.strangerBurstCache.size >= STRANGER_INFO_BURST_CACHE_MAX) {
+            const oldest = state.strangerBurstCache.keys().next().value;
+
+            if (oldest === undefined) {
+                break;
+            }
+
+            state.strangerBurstCache.delete(oldest);
+        }
+    }
+
+    state.strangerBurstCache.set(userId, {
+        info: structuredClone(info),
+        expiresAt: now + STRANGER_INFO_BURST_TTL_MS,
+    });
+}
 
 export interface GroupSystemMessageQuery {
     groupId?: number;
@@ -304,7 +376,30 @@ export async function getGroupMemberList(
     }
 }
 
-export async function getGroupMemberInfo(
+export function getGroupMemberInfo(
+    bridge: BridgeInterface,
+    groupId: number,
+    userId: number,
+    noCache?: boolean,
+): Promise<JsonObject | null> {
+    const state = getContactActionDedup(bridge);
+    const key = `${groupId}:${userId}:${noCache ? 1 : 0}`;
+    const existing = state.inFlightGroupMember.get(key);
+
+    if (existing) {
+        return existing.then((result) => (result ? structuredClone(result) : null));
+    }
+
+    const task = loadGroupMemberInfo(bridge, groupId, userId, noCache).finally(() => {
+        if (state.inFlightGroupMember.get(key) === task) {
+            state.inFlightGroupMember.delete(key);
+        }
+    });
+    state.inFlightGroupMember.set(key, task);
+    return task.then((result) => (result ? structuredClone(result) : null));
+}
+
+async function loadGroupMemberInfo(
     bridge: BridgeInterface,
     groupId: number,
     userId: number,
@@ -328,7 +423,9 @@ export async function getGroupMemberInfo(
 
     if (noCache || !profile) {
         try {
-            profile = await bridge.apis.contacts.fetchUserProfile(userId);
+            profile = noCache
+                ? await bridge.apis.contacts.fetchUserProfile(userId, { force: true })
+                : await bridge.apis.contacts.fetchUserProfile(userId);
         } catch (error) {
             log.warn(
                 'group member profile unavailable: group=%d member=%d error=%s',
@@ -436,27 +533,56 @@ async function strangerCorpInfo(
     }
 }
 
-export async function getStrangerInfo(
+export function getStrangerInfo(
     bridge: BridgeInterface,
     userId: number,
 ): Promise<JsonObject | null> {
     const device = findDatalineDeviceByUin(userId);
 
     if (device) {
-        return {
+        return Promise.resolve({
             user_id: device.uin,
             nickname: device.name,
             remark: device.name,
             sex: 'unknown',
             age: 0,
             long_nick: '',
-        };
+        });
     }
 
+    const state = getContactActionDedup(bridge);
+    const cached = readStrangerBurstCache(state, userId);
+
+    if (cached) {
+        return Promise.resolve(cached);
+    }
+
+    const existing = state.inFlightStranger.get(userId);
+
+    if (existing) {
+        return existing.then((result) => (result ? structuredClone(result) : null));
+    }
+
+    const task = loadStrangerInfo(bridge, userId, state).finally(() => {
+        if (state.inFlightStranger.get(userId) === task) {
+            state.inFlightStranger.delete(userId);
+        }
+    });
+    state.inFlightStranger.set(userId, task);
+    return task.then((result) => (result ? structuredClone(result) : null));
+}
+
+async function loadStrangerInfo(
+    bridge: BridgeInterface,
+    userId: number,
+    state: ContactActionDedupState,
+): Promise<JsonObject | null> {
     try {
         const p = await bridge.apis.contacts.fetchUserProfile(userId);
         const corp = await strangerCorpInfo(bridge, p);
-        return formatStrangerInfo(p, corp);
+        const info = formatStrangerInfo(p, corp);
+        writeStrangerBurstCache(state, userId, info);
+        return info;
     } catch (error) {
         log.warn(
             'user profile refresh failed, checking cached profile: user=%d error=%s',

@@ -1213,4 +1213,41 @@ describe('parseMessage', () => {
             ]);
         });
     });
+
+    describe('repeated @ mention UID deduplication', () => {
+        it('resolves each unique mention UIN at most once across repeated JSON at segments', async () => {
+            const resolveMentionUid = vi.fn(async (uin: number) => `u_${uin}`);
+            const segments = [
+                ...Array.from({ length: 10 }, () => ({ type: 'at', data: { qq: '123456' } })),
+                { type: 'at', data: { qq: '654321' } },
+                { type: 'at', data: { qq: '123456' } },
+                { type: 'text', data: { text: 'ping' } },
+            ];
+
+            const result = await parseMessage(segments as any, false, { resolveMentionUid });
+
+            expect(resolveMentionUid).toHaveBeenCalledTimes(2);
+            expect(resolveMentionUid).toHaveBeenNthCalledWith(1, 123456);
+            expect(resolveMentionUid).toHaveBeenNthCalledWith(2, 654321);
+            const ats = result.filter((el) => el.type === 'at');
+            expect(ats).toHaveLength(12);
+            expect(
+                ats.filter((el) => el.targetUin === 123456).every((el) => el.uid === 'u_123456'),
+            ).toBe(true);
+            expect(ats.find((el) => el.targetUin === 654321)?.uid).toBe('u_654321');
+        });
+
+        it('resolves each unique mention UIN at most once across repeated CQ at codes', async () => {
+            const resolveMentionUid = vi.fn(async (uin: number) => `u_${uin}`);
+            const cq = `${'[CQ:at,qq=987654]'.repeat(10)} hello`;
+
+            const result = await parseMessage(cq, false, { resolveMentionUid });
+
+            expect(resolveMentionUid).toHaveBeenCalledTimes(1);
+            expect(resolveMentionUid).toHaveBeenCalledWith(987654);
+            const ats = result.filter((el) => el.type === 'at');
+            expect(ats).toHaveLength(10);
+            expect(ats.every((el) => el.uid === 'u_987654')).toBe(true);
+        });
+    });
 });

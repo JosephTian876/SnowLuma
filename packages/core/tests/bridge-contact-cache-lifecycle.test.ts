@@ -2,7 +2,28 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IdentityService } from '@snowluma/protocol/identity-service';
 import { FetchGroupMemberListPage } from '@snowluma/protocol/oidb-services/contacts/fetch-group-member-list-page';
 import { FetchRobotUinRanges } from '@snowluma/protocol/oidb-services/contacts/fetch-robot-uin-ranges';
+import { FetchUserProfile } from '@snowluma/protocol/oidb-services/contacts/fetch-user-profile';
+import { FetchUserProfileByUid } from '@snowluma/protocol/oidb-services/contacts/fetch-user-profile-by-uid';
+import type { UserProfileInfo } from '@snowluma/protocol/qq-info';
 import { Bridge } from '../src/bridge/bridge';
+
+function makeProfile(uin: number, nickname: string): UserProfileInfo {
+    return {
+        uin,
+        uid: `u_${uin}`,
+        nickname,
+        remark: '',
+        qid: '',
+        sex: 'unknown',
+        age: 0,
+        sign: '',
+        avatar: '',
+        level: 10,
+        qidianMasterFlag: 0,
+        qidianCrewFlag: 0,
+        qidianCrewFlag2: 0,
+    };
+}
 
 afterEach(() => {
     vi.restoreAllMocks();
@@ -78,4 +99,67 @@ describe('Bridge contact cache lifecycle', () => {
             expect(vi.getTimerCount()).toBe(0);
         },
     );
+
+    it('coalesces concurrent fetchUserProfile and fetchUserProfileByUid bursts with a short 5s TTL and disposes cleanly', async () => {
+        vi.useFakeTimers();
+        const bridge = new Bridge(IdentityService.memory('10001'));
+        let releaseProfile!: () => void;
+        let profileSeq = 0;
+        const loadProfile = vi.spyOn(FetchUserProfile, 'invoke').mockImplementation(async () => {
+            profileSeq += 1;
+
+            if (profileSeq === 1) {
+                await new Promise<void>((resolve) => {
+                    releaseProfile = resolve;
+                });
+            }
+
+            return makeProfile(20001, `User-${profileSeq}`);
+        });
+        const loadByUid = vi
+            .spyOn(FetchUserProfileByUid, 'invoke')
+            .mockImplementation(async () => makeProfile(20002, 'ByUid'));
+
+        try {
+            // 10 simultaneous calls coalesce onto 1 OIDB 0xfe1_2 request
+            const burst = Array.from({ length: 10 }, () =>
+                bridge.apis.contacts.fetchUserProfile(20001),
+            );
+            await Promise.resolve();
+            releaseProfile();
+            const burstResults = await Promise.all(burst);
+            expect(loadProfile).toHaveBeenCalledTimes(1);
+            expect(burstResults.every((p) => p.nickname === 'User-1')).toBe(true);
+            burstResults[0]!.nickname = 'mutated';
+            expect(burstResults[1]!.nickname).toBe('User-1');
+
+            // Sequential follow-up within 5s hits cache
+            await vi.advanceTimersByTimeAsync(2_000);
+            expect((await bridge.apis.contacts.fetchUserProfile(20001)).nickname).toBe('User-1');
+            expect(loadProfile).toHaveBeenCalledTimes(1);
+
+            // force: true bypasses the 5s window while still returning fresh data
+            expect(
+                (await bridge.apis.contacts.fetchUserProfile(20001, { force: true })).nickname,
+            ).toBe('User-2');
+            expect(loadProfile).toHaveBeenCalledTimes(2);
+
+            // After 5s window expires, ordinary fetch refreshes automatically
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect((await bridge.apis.contacts.fetchUserProfile(20001)).nickname).toBe('User-3');
+            expect(loadProfile).toHaveBeenCalledTimes(3);
+
+            // Concurrent fetchUserProfileByUid burst also coalesces onto 1 request
+            const uidBurst = await Promise.all(
+                Array.from({ length: 6 }, () =>
+                    bridge.apis.contacts.fetchUserProfileByUid('u_20002'),
+                ),
+            );
+            expect(loadByUid).toHaveBeenCalledTimes(1);
+            expect(uidBurst.every((p) => p.uin === 20002)).toBe(true);
+        } finally {
+            await bridge.dispose();
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    });
 });

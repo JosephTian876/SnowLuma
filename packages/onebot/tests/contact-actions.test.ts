@@ -815,6 +815,105 @@ describe('onebot/contact-actions / getGroupMemberInfo', () => {
 
         await expect(getGroupMemberInfo(bridge, 1300, 77)).rejects.toThrow('range unavailable');
     });
+
+    it('coalesces concurrent getGroupMemberInfo bursts while keeping live group card updates immediate', async () => {
+        let resolveMembers!: (value: GroupMemberInfo[]) => void;
+        let resolveProfile!: (value: UserProfileInfo) => void;
+        let currentMember: GroupMemberInfo | null = null;
+        let cachedProfile: UserProfileInfo | null = null;
+
+        const fetchGroupMemberList = vi.fn(
+            () =>
+                new Promise<GroupMemberInfo[]>((resolve) => {
+                    resolveMembers = (members) => {
+                        currentMember = members[0] ?? null;
+                        resolve(members);
+                    };
+                }),
+        );
+        const fetchUserProfile = vi.fn(
+            () =>
+                new Promise<UserProfileInfo>((resolve) => {
+                    resolveProfile = (profile) => {
+                        cachedProfile = profile;
+                        resolve(profile);
+                    };
+                }),
+        );
+        const bridge = fakeBridge({
+            fetchGroupMemberList,
+            fetchUserProfile,
+            identity: fakeIdentity({
+                findGroupMember: (gid: number, uin: number) =>
+                    gid === 1600 && uin === 90 ? currentMember : null,
+                findUserProfile: (uin: number) => (uin === 90 ? cachedProfile : null),
+            }),
+        });
+
+        // 10 simultaneous getGroupMemberInfo calls (e.g. repeated @ in one message)
+        const pending = Array.from({ length: 10 }, () => getGroupMemberInfo(bridge, 1600, 90));
+        await Promise.resolve();
+        resolveMembers([makeMember(90, 'Alice', 'OldCard')]);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        resolveProfile(makeProfile(90, 'Alice'));
+
+        const results = await Promise.all(pending);
+        expect(fetchGroupMemberList).toHaveBeenCalledTimes(1);
+        expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+        expect(results).toHaveLength(10);
+        expect(results.every((entry) => entry?.card === 'OldCard')).toBe(true);
+        // Each caller receives an independent object clone
+        results[0]!.card = 'mutated';
+        expect(results[1]!.card).toBe('OldCard');
+
+        // Live card update in identity must be visible immediately with zero staleness
+        currentMember = makeMember(90, 'Alice', 'FreshCard');
+        const afterCardUpdate = await getGroupMemberInfo(bridge, 1600, 90);
+        expect(afterCardUpdate?.card).toBe('FreshCard');
+        expect(fetchGroupMemberList).toHaveBeenCalledTimes(1);
+        expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+    });
+
+    it('coalesces concurrent noCache=true getGroupMemberInfo calls without caching sequential refreshes', async () => {
+        let releaseFetch!: () => void;
+        let cardVersion = 0;
+        let currentMember = makeMember(91, 'Bob', 'v0');
+        const fetchGroupMemberList = vi.fn(async () => {
+            if (cardVersion === 0) {
+                await new Promise<void>((resolve) => {
+                    releaseFetch = resolve;
+                });
+            }
+
+            cardVersion += 1;
+            currentMember = makeMember(91, 'Bob', `v${cardVersion}`);
+            return [currentMember];
+        });
+        const fetchUserProfile = vi.fn(async () => makeProfile(91, 'Bob'));
+        const bridge = fakeBridge({
+            fetchGroupMemberList,
+            fetchUserProfile,
+            identity: fakeIdentity({
+                findGroupMember: () => currentMember,
+                findUserProfile: () => makeProfile(91, 'Bob'),
+            }),
+        });
+
+        const burst = Array.from({ length: 6 }, () => getGroupMemberInfo(bridge, 1601, 91, true));
+        await Promise.resolve();
+        releaseFetch();
+        const burstResults = await Promise.all(burst);
+        expect(fetchGroupMemberList).toHaveBeenCalledTimes(1);
+        expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+        expect(fetchUserProfile).toHaveBeenCalledWith(91, { force: true });
+        expect(burstResults.every((entry) => entry?.card === 'v1')).toBe(true);
+
+        // A later explicit noCache=true call refreshes again cleanly
+        const refreshed = await getGroupMemberInfo(bridge, 1601, 91, true);
+        expect(fetchGroupMemberList).toHaveBeenCalledTimes(2);
+        expect(fetchUserProfile).toHaveBeenCalledTimes(2);
+        expect(refreshed?.card).toBe('v2');
+    });
 });
 
 describe('onebot/contact-actions / getStrangerInfo', () => {
@@ -1052,6 +1151,69 @@ describe('onebot/contact-actions / getStrangerInfo', () => {
             long_nick: '',
         });
         expect(fetchUserProfile).not.toHaveBeenCalled();
+    });
+
+    it('coalesces concurrent bursts and deduplicates short-window sequential getStrangerInfo calls without stale long caching', async () => {
+        vi.useFakeTimers();
+
+        try {
+            let releaseProfile!: () => void;
+            let callCount = 0;
+            const fetchUserProfile = vi.fn(async () => {
+                callCount += 1;
+
+                if (callCount === 1) {
+                    await new Promise<void>((resolve) => {
+                        releaseProfile = resolve;
+                    });
+                }
+
+                return makeProfile(55556, `Nick-${callCount}`);
+            });
+            const bridge = fakeBridge({ fetchUserProfile });
+
+            // 8 simultaneous calls within 1ms coalesce onto one upstream fetch
+            const burst = Array.from({ length: 8 }, () => getStrangerInfo(bridge, 55556));
+            await Promise.resolve();
+            releaseProfile();
+            const burstResults = await Promise.all(burst);
+            expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+            expect(burstResults.every((entry) => entry?.nickname === 'Nick-1')).toBe(true);
+            burstResults[0]!.nickname = 'caller-mutated';
+            expect(burstResults[1]!.nickname).toBe('Nick-1');
+
+            // Sequential repeat within the short 5s burst window reuses the fresh snapshot
+            await vi.advanceTimersByTimeAsync(1_000);
+            const repeated = await getStrangerInfo(bridge, 55556);
+            expect(repeated?.nickname).toBe('Nick-1');
+            expect(fetchUserProfile).toHaveBeenCalledTimes(1);
+
+            // After the 5s window expires, a fresh live profile is fetched
+            await vi.advanceTimersByTimeAsync(4_001);
+            const refreshed = await getStrangerInfo(bridge, 55556);
+            expect(refreshed?.nickname).toBe('Nick-2');
+            expect(fetchUserProfile).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not cache error-fallback getStrangerInfo responses across subsequent calls', async () => {
+        const fetchUserProfile = vi
+            .fn<() => Promise<UserProfileInfo>>()
+            .mockRejectedValueOnce(new Error('temporary net hiccup'))
+            .mockResolvedValueOnce(makeProfile(55557, 'Recovered'));
+        const bridge = fakeBridge({
+            fetchUserProfile,
+            identity: fakeIdentity({
+                findUserProfile: () => makeProfile(55557, 'StaleCached'),
+                findFriend: () => null,
+            }),
+        });
+
+        expect((await getStrangerInfo(bridge, 55557))?.nickname).toBe('StaleCached');
+        expect((await getStrangerInfo(bridge, 55557))?.nickname).toBe('Recovered');
+        expect(fetchUserProfile).toHaveBeenCalledTimes(2);
     });
 });
 

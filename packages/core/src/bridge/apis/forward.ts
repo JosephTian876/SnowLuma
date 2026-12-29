@@ -48,9 +48,9 @@ const FORWARD_LONG_MSG_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const FORWARD_NAME_PLACEHOLDER = 'QQ用户';
 
 /** Bounds on the L4 (per-uin profile) fallback when enriching forward senders.
- *  Profile lookups are un-cached single-point OIDB calls Tencent rate-limits
- *  aggressively, so cap how many distinct uins one forward resolves and how
- *  many run at once — the rest keep the placeholder. */
+ *  Profile lookups use a short-TTL single-flight OIDB call that Tencent still
+ *  rate-limits aggressively across distinct uins, so cap how many distinct uins
+ *  one forward resolves and how many run at once — the rest keep the placeholder. */
 const FORWARD_PROFILE_MAX = 20;
 const FORWARD_PROFILE_CONCURRENCY = 4;
 
@@ -935,10 +935,11 @@ export class ForwardApi {
         }
 
         // L4 — user profile for the residue (members who left the group, private
-        // nodes). fetchUserProfile is an un-cached single-point OIDB 0xFE1_2, and
-        // Tencent rate-limits these hard (see ContactsApi's member-list note), so:
-        // dedupe by uin, CAP the count (drop the rest to placeholder), and resolve
-        // in small concurrency-limited batches. Best-effort.
+        // nodes). fetchUserProfile is a single-point OIDB 0xFE1_2 call (with only a
+        // short TTL cache), and Tencent rate-limits distinct lookups hard (see
+        // ContactsApi's member-list note), so: dedupe by uin, CAP the count (drop
+        // the rest to placeholder), and resolve in small concurrency-limited batches.
+        // Best-effort.
         const uins = [
             ...new Set(residue.filter((n) => this.needsName(n)).map((n) => n.userUin)),
         ].slice(0, FORWARD_PROFILE_MAX);

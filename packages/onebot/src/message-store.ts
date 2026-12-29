@@ -33,6 +33,7 @@ export interface MessageIdLookupKey {
     sessionId: number;
     sequence: number;
     eventName: string;
+    sequenceAuthoritative?: boolean;
     clientSequence?: number;
     privateDirection?: MessageMeta['privateDirection'];
     random?: number;
@@ -206,7 +207,7 @@ export class MessageStore {
                 'SELECT is_group, session_id, sequence, event_name, client_sequence, private_direction, media_data FROM messages WHERE message_hash = ?',
             );
             this.stmtFindIdentity = this.db.prepare(
-                'SELECT is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, media_data FROM messages WHERE message_hash = ?',
+                'SELECT is_group, session_id, sequence, sequence_authoritative, event_name, client_sequence, private_direction, random, timestamp, media_data, (data IS NOT NULL) AS has_data FROM messages WHERE message_hash = ?',
             );
             this.stmtFindGroupBySequence = this.db.prepare(
                 `SELECT message_hash
@@ -473,6 +474,7 @@ export class MessageStore {
                 sessionId,
                 sequence: normalizeNonNtPrivate ? 0 : sequence,
                 eventName,
+                sequenceAuthoritative: options.sequenceAuthoritative !== false,
                 clientSequence: isGroup
                     ? 0
                     : normalizeNonNtPrivate
@@ -618,6 +620,7 @@ export class MessageStore {
             sessionId,
             sequence: !isGroup && eventName !== PRIVATE_NT_MESSAGE_EVENT ? 0 : sequence,
             eventName,
+            sequenceAuthoritative: options.sequenceAuthoritative !== false,
             clientSequence: isGroup
                 ? 0
                 : eventClientSequence > 0
@@ -836,6 +839,7 @@ export class MessageStore {
             sessionId: meta.targetId,
             sequence: meta.sequence,
             eventName: meta.eventName,
+            sequenceAuthoritative: meta.sequenceAuthoritative !== false,
             clientSequence: meta.clientSequence,
             privateDirection: meta.privateDirection,
             random: meta.random,
@@ -1087,20 +1091,59 @@ export class MessageStore {
             lookupClientSeq,
         )) as PrivateIdentityCandidateRow[];
 
-        for (const row of [...byClientSeq, ...bySeq]) {
-            if (!isValidMessageId(row.message_hash)) {
+        // Deduplicate candidates by `message_hash` and restrict the `bySeq` fallback
+        // exclusively to `storeEvent`-first rows (`client_sequence === 0`) so a stored
+        // `temp_message` or non-NT history row's `ntMsgSeq` (`sequence`) is never
+        // cross-matched against another message's `clientSequence`.
+        const candidates: Array<{ row: PrivateIdentityCandidateRow; fromSeqFallback: boolean }> =
+            [];
+        const seenMessageIds = new Set<number>();
+
+        for (const row of byClientSeq) {
+            if (!isValidMessageId(row.message_hash) || seenMessageIds.has(row.message_hash)) {
                 continue;
             }
 
-            if (row.event_name !== key.eventName) {
+            seenMessageIds.add(row.message_hash);
+            candidates.push({ row, fromSeqFallback: false });
+        }
+
+        for (const row of bySeq) {
+            if (
+                !isValidMessageId(row.message_hash) ||
+                seenMessageIds.has(row.message_hash) ||
+                row.client_sequence !== 0
+            ) {
+                continue;
+            }
+
+            seenMessageIds.add(row.message_hash);
+            candidates.push({ row, fromSeqFallback: true });
+        }
+
+        // Write-path non-NT event lookups (e.g. `storeEventResolved` fallback/recall
+        // cleanup) can match a probed `PRIVATE_NT_MESSAGE_EVENT` metadata row by
+        // `client_sequence`, mirroring `isPrivateMetaHashCollision`'s fast path.
+        const allowNtClientSeqMatch =
+            forWrite &&
+            incomingDirection >= 0 &&
+            key.sequence === 0 &&
+            Number.isInteger(key.clientSequence) &&
+            (key.clientSequence as number) > 0;
+
+        for (const { row, fromSeqFallback } of candidates) {
+            const eventNameMatches =
+                row.event_name === key.eventName ||
+                (!fromSeqFallback &&
+                    allowNtClientSeqMatch &&
+                    row.event_name === PRIVATE_NT_MESSAGE_EVENT);
+
+            if (!eventNameMatches) {
                 continue;
             }
 
             if (forWrite) {
-                const samePositiveSeq =
-                    row.sequence > 0 && key.sequence > 0 && row.sequence === key.sequence;
-
-                if (!samePositiveSeq && row.private_direction !== incomingDirection) {
+                if (row.private_direction !== incomingDirection) {
                     continue;
                 }
             } else if (
@@ -1184,14 +1227,16 @@ export class MessageStore {
             isGroup: false,
             targetId: key.sessionId,
             sequence: key.sequence,
-            sequenceAuthoritative: key.eventName === PRIVATE_NT_MESSAGE_EVENT && key.sequence > 0,
+            sequenceAuthoritative:
+                key.sequenceAuthoritative ??
+                (key.eventName === PRIVATE_NT_MESSAGE_EVENT && key.sequence > 0),
             eventName: key.eventName,
             clientSequence: key.clientSequence ?? 0,
             ...(key.privateDirection ? { privateDirection: key.privateDirection } : {}),
             random: key.random ?? 0,
             timestamp: key.timestamp ?? 0,
         };
-        let collided = isMetaHashCollision(existing, syntheticMeta, incomingDirection);
+        let collided = isPrivateMetaHashCollision(existing, syntheticMeta, incomingDirection);
 
         if (
             !collided &&
@@ -1227,6 +1272,7 @@ export class MessageStore {
             existing.is_group === 0 &&
             existing.private_direction === 1 &&
             incomingDirection === 1 &&
+            existing.event_name === syntheticMeta.eventName &&
             existing.session_id !== syntheticMeta.targetId &&
             existing.sequence === syntheticMeta.sequence &&
             existing.client_sequence === syntheticMeta.clientSequence &&
@@ -1346,6 +1392,7 @@ export class MessageStore {
                 sessionId: meta.targetId,
                 sequence: meta.sequence,
                 eventName: meta.eventName,
+                sequenceAuthoritative: meta.sequenceAuthoritative !== false,
                 clientSequence: meta.clientSequence,
                 privateDirection: meta.privateDirection,
                 random: meta.random,
@@ -2093,6 +2140,7 @@ interface MessageFullIdentityRow extends MessageIdentityRow {
     sequence_authoritative: number;
     random: number;
     timestamp: number;
+    has_data: number;
 }
 
 interface PrivateIdentityCandidateRow extends SqliteRow {
@@ -2113,22 +2161,21 @@ interface ResolveMessageIdResult {
     exhausted: boolean;
 }
 
-function isMetaHashCollision(
+function isPrivateMetaHashCollision(
     existing: MessageFullIdentityRow,
     meta: MessageMeta,
     incomingDirection: number,
 ): boolean {
-    if (existing.is_group !== (meta.isGroup ? 1 : 0) || existing.session_id !== meta.targetId) {
+    if (existing.is_group !== 0 || existing.session_id !== meta.targetId) {
         return true;
     }
 
-    if (meta.isGroup) {
-        if (existing.sequence > 0 || meta.sequence > 0) {
-            return existing.sequence !== meta.sequence;
-        }
-
-        return false;
-    }
+    const timestampsDrift =
+        existing.timestamp > 0 &&
+        meta.timestamp > 0 &&
+        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS;
+    const existingIsNt = existing.event_name === PRIVATE_NT_MESSAGE_EVENT;
+    const incomingIsNt = meta.eventName === PRIVATE_NT_MESSAGE_EVENT;
 
     if (
         existing.private_direction >= 0 &&
@@ -2138,57 +2185,95 @@ function isMetaHashCollision(
         return true;
     }
 
-    // Never allow a directionless row (e.g. temp_message with private_direction=-1)
-    // to be clobbered by a directed friend message (or vice versa), except when
-    // both carry the exact same positive sequence in the same event namespace.
-    if (
-        existing.private_direction < 0 !== incomingDirection < 0 &&
-        !(
+    // Isolate directionless rows (e.g. temp_message with private_direction=-1) from
+    // directed friend rows. Allow crossing only for:
+    //  1) same conversation-wide NT sequence in PRIVATE_NT_MESSAGE_EVENT, or
+    //  2) one-way direction enrichment (-1 -> 0/1) onto an authoritative meta-only
+    //     row (`has_data === 0`) with matching positive sequence and event namespace
+    //     within the quote drift window.
+    if (existing.private_direction < 0 !== incomingDirection < 0) {
+        const sameNtSeq =
+            existingIsNt &&
+            incomingIsNt &&
+            existing.sequence > 0 &&
+            existing.sequence === meta.sequence;
+        const legacyMetaDirectionEnrichment =
+            existing.private_direction < 0 &&
+            incomingDirection >= 0 &&
+            existing.has_data === 0 &&
+            existing.sequence_authoritative === 1 &&
+            meta.sequenceAuthoritative !== false &&
             existing.sequence > 0 &&
             existing.sequence === meta.sequence &&
-            existing.event_name === meta.eventName
-        )
-    ) {
-        return true;
+            existing.event_name === meta.eventName &&
+            !timestampsDrift;
+
+        if (!sameNtSeq && !legacyMetaDirectionEnrichment) {
+            return true;
+        }
     }
 
-    const timestampsDrift =
-        existing.timestamp > 0 &&
-        meta.timestamp > 0 &&
-        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS;
-
     if (existing.sequence > 0 && meta.sequence > 0) {
-        // Conversation-wide NT sequence uniquely identifies a private message in a session,
-        // but must never cross-match against a non-NT sequence space.
-        if (existing.sequence === meta.sequence) {
-            return (
-                (existing.event_name === PRIVATE_NT_MESSAGE_EVENT) !==
-                (meta.eventName === PRIVATE_NT_MESSAGE_EVENT)
+        // Conversation-wide NT sequence uniquely identifies a private message in a session.
+        if (existingIsNt && incomingIsNt) {
+            return existing.sequence !== meta.sequence;
+        }
+
+        // An existing `storeEvent`-first non-NT row holds `clientSeq` in `sequence` with
+        // `client_sequence = 0`; allow upgrading it to an NT metadata row only when
+        // direction, clientSequence, and drift all match.
+        if (!existingIsNt && incomingIsNt) {
+            return !(
+                existing.client_sequence === 0 &&
+                (incomingDirection < 0 || existing.private_direction === incomingDirection) &&
+                meta.clientSequence > 0 &&
+                existing.sequence === meta.clientSequence &&
+                !timestampsDrift
             );
         }
 
-        // If the existing row was created by `storeEvent()` before `storeMeta()`,
-        // its `sequence` holds `clientSeq` and `client_sequence` is 0.
-        // Never match an existing `PRIVATE_NT_MESSAGE_EVENT` row (which already
-        // holds an authoritative NT sequence) or a directionless temp-session row
-        // against a directed friend NT message.
-        if (
-            existing.client_sequence === 0 &&
-            existing.event_name !== PRIVATE_NT_MESSAGE_EVENT &&
-            meta.eventName === PRIVATE_NT_MESSAGE_EVENT &&
-            (incomingDirection < 0 || existing.private_direction === incomingDirection) &&
-            meta.clientSequence > 0 &&
-            existing.sequence === meta.clientSequence &&
-            !timestampsDrift
-        ) {
-            return false;
+        // Never cross-match a non-NT positive sequence against an existing NT row.
+        if (existingIsNt) {
+            return true;
         }
 
-        return true;
+        // Both sides are non-NT with positive `sequence`: require identical namespace,
+        // sequence, drift window, and compatible `clientSequence`.
+        if (
+            existing.event_name !== meta.eventName ||
+            existing.sequence !== meta.sequence ||
+            timestampsDrift
+        ) {
+            return true;
+        }
+
+        if (existing.client_sequence > 0 && meta.clientSequence > 0) {
+            return existing.client_sequence !== meta.clientSequence;
+        }
+
+        if (existing.client_sequence === 0 && meta.clientSequence > 0) {
+            // Existing `storeEvent`-first row carries `clientSeq` in `sequence`; do not
+            // let a `temp_message` whose `ntMsgSeq` happens to equal that value clobber it.
+            return existing.sequence !== meta.clientSequence;
+        }
+
+        if (existing.client_sequence > 0 && meta.clientSequence === 0) {
+            if (
+                existing.has_data === 0 &&
+                existing.sequence_authoritative === 1 &&
+                meta.sequenceAuthoritative !== false
+            ) {
+                return false;
+            }
+
+            return existing.client_sequence !== meta.sequence;
+        }
+
+        return false;
     }
 
     if (existing.sequence > 0 && meta.sequence === 0) {
-        if (existing.event_name === PRIVATE_NT_MESSAGE_EVENT) {
+        if (existingIsNt) {
             // Live `storeMeta(ntMsgSeq, clientSeq)` followed by `storeEventResolved(clientSeq)`
             // matches only when `client_sequence` is present, equal, and within drift.
             return !(
@@ -2215,14 +2300,18 @@ function isMetaHashCollision(
         }
 
         if (meta.clientSequence > 0) {
-            return existing.client_sequence !== meta.clientSequence || timestampsDrift;
+            return (
+                (!incomingIsNt && existing.event_name !== meta.eventName) ||
+                existing.client_sequence !== meta.clientSequence ||
+                timestampsDrift
+            );
         }
 
         // Only compare `existing.client_sequence` against `meta.sequence` within the
         // same non-NT namespace; never match a conversation-wide NT sequence against
         // a non-NT sender-local `client_sequence`.
         if (
-            meta.eventName === PRIVATE_NT_MESSAGE_EVENT ||
+            incomingIsNt ||
             existing.event_name !== meta.eventName ||
             existing.client_sequence !== meta.sequence
         ) {
@@ -2253,7 +2342,7 @@ function isMetaHashCollision(
 }
 
 function isLegacySelfKeyedOutgoingEquivalence(
-    existing: MessageIdentityRow,
+    existing: MessageFullIdentityRow,
     meta: MessageMeta,
     incomingDirection: number,
     existingData: string | null,
@@ -2263,10 +2352,20 @@ function isLegacySelfKeyedOutgoingEquivalence(
         meta.isGroup ||
         existing.private_direction !== 1 ||
         incomingDirection !== 1 ||
+        existing.event_name !== meta.eventName ||
         existing.sequence !== meta.sequence ||
         existing.client_sequence !== meta.clientSequence ||
         (existing.sequence <= 0 && existing.client_sequence <= 0) ||
         !existingData
+    ) {
+        return false;
+    }
+
+    if (
+        (existing.event_name !== PRIVATE_NT_MESSAGE_EVENT || existing.sequence === 0) &&
+        existing.timestamp > 0 &&
+        meta.timestamp > 0 &&
+        Math.abs(existing.timestamp - meta.timestamp) > PRIVATE_QUOTE_MAX_DRIFT_SECONDS
     ) {
         return false;
     }

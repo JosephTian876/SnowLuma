@@ -94,6 +94,9 @@ export class SingleFlightCache<K, V> {
     /**
      * Return a fresh cached value or an in-flight load for `key` without
      * starting a new load or scheduling a cache entry/timer on a miss.
+     *
+     * Note: caches storing `undefined` as a legitimate value cannot distinguish
+     * a cached `undefined` hit from a miss via `peek()`.
      */
     peek(key: K): V | Promise<V> | undefined {
         if (this.disposed) {

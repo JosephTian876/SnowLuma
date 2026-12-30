@@ -1373,7 +1373,7 @@ describe('durable historical media', () => {
             const collidingBaseId = hashMessageIdInt32(99, 456, GROUP_MESSAGE_EVENT);
             const groupAImg = await elementsToOneBotSegments(
                 converter(media),
-                [{ type: 'image', ...image, fileId: 'kazusa-old.png', md5Hex: 'aa'.repeat(16) }],
+                [{ type: 'image', ...image, fileId: 'group-a-old.png', md5Hex: 'aa'.repeat(16) }],
                 true,
                 123,
             );
@@ -1535,7 +1535,7 @@ describe('durable historical media', () => {
                 },
                 {
                     kind: 'group_message',
-                    groupName: 'Kazusa',
+                    groupName: 'Group A',
                     time: 1700000310,
                     selfUin: 10001,
                     groupId: 123,
